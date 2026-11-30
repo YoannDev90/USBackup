@@ -157,7 +157,7 @@ fn generate_default_config() -> AppConfig {
 /// it, so a malicious USB key cannot redirect a config write to a host file.
 /// `mode` is applied at creation time on Unix (no window with wider
 /// permissions).
-fn write_atomic(path: &Path, content: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, content: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

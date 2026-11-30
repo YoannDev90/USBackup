@@ -14,13 +14,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use sysinfo::Disks;
 
+pub mod store;
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static REPROBE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_enabled(v: bool) {
     ENABLED.store(v, Ordering::Relaxed);
 }
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// `--reprobe`: ignore the cached result and measure again.
+pub fn set_reprobe(v: bool) {
+    REPROBE.store(v, Ordering::Relaxed);
+}
+pub fn reprobe() -> bool {
+    REPROBE.load(Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

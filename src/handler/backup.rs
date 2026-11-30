@@ -723,6 +723,32 @@ fn resolve_tuning(device_config: &DeviceConfig, usb_path: &Path) -> Option<crate
     if !crate::tune::enabled() {
         return None;
     }
+    // The probe writes to the key to measure it, so its result is cached per
+    // device and reused until it is stale (--reprobe forces a new one).
+    let cache_key = device_config
+        .uuid
+        .clone()
+        .unwrap_or_else(|| device_config.name.clone());
+    let cache_dir = crate::storage::get_config_dir();
+    if !crate::tune::reprobe() {
+        if let Some(cached) = crate::tune::store::load(&cache_dir, &cache_key) {
+            if crate::tune::store::should_reuse(&cached, chrono::Utc::now()) {
+                info!(
+                    "Smart tuning reused for {} (probed {}): metadata_concurrency={}, bulk_concurrency={}, buffer_size={}, bulk_threshold={}, hard_links={}, symlinks={}",
+                    device_config.name,
+                    cached.probed_at,
+                    cached.tuning.metadata_concurrency,
+                    cached.tuning.bulk_concurrency,
+                    cached.tuning.buffer_size,
+                    cached.tuning.bulk_threshold,
+                    cached.tuning.hard_links,
+                    cached.tuning.symlinks
+                );
+                return Some(cached.tuning);
+            }
+            debug!("Cached smart tuning for {} is stale", device_config.name);
+        }
+    }
     match crate::tune::probe(usb_path) {
         Ok(t) => {
             // Clamp whatever the probe measured to the engine's safe ranges.
@@ -740,6 +766,14 @@ fn resolve_tuning(device_config: &DeviceConfig, usb_path: &Path) -> Option<crate
             );
             if let Some(note) = &t.note {
                 info!("Smart tuning note: {}", note);
+            }
+            if t.note.is_none() {
+                if let Err(e) = crate::tune::store::save(&cache_dir, &cache_key, &t) {
+                    warn!(
+                        "Could not cache smart tuning for {}: {}",
+                        device_config.name, e
+                    );
+                }
             }
             Some(t)
         }

@@ -110,7 +110,7 @@ flowchart TB
     F --> G{HMAC valid?}
     G -->|No| H([Security alert])
     G -->|Yes| S{--smart?}
-    S -->|Yes| T[Probe key + tune engine]
+    S -->|Yes| T[Cached tuning?<br/>probe only if stale]
     S -->|No| U[Default knobs]
     T --> I[Sync: native engine]
     U --> I
@@ -123,6 +123,8 @@ flowchart TB
 3. **Authorize** — check the UUID against the local whitelist / ask-each-time / ignore lists.
 4. **Verify** — mount the key, read `.usbackup.toml`, check the HMAC-SHA256 signature against the machine-local secret. A mismatch (tampering, config from another machine) aborts the backup and raises a security alert.
 5. **Execute** — for each backup rule, run the native sync engine (plain mirror or hard-link snapshots), then post-backup actions.
+
+With `--smart`, the probe measures the key once and caches the result per device (`<config>/tuning/<uuid>.toml`, valid 30 days); `--reprobe` ignores the cache and measures again.
 
 ### Device actions
 

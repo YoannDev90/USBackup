@@ -27,6 +27,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`usbackup restore <uuid>`** — copies a snapshot back out of the key, to
   the rule's original source folder or `--to <dir>`, with `--keep-existing`
   to only bring back what is missing. Never writes to the key.
+- **`--reprobe` and a tuning cache** — `--smart` now caches what it measured
+  per device for 30 days instead of rewriting hundreds of megabytes to the
+  key on every run; `--reprobe` forces a fresh measurement.
 - **`--dry-run`** — plan a run and report what would be copied and removed
   without writing anything.
 - **Per-file snapshot index** — `<key>/.usbackup/indexes/<snapshot>.jsonl`
