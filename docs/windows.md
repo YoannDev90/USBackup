@@ -35,6 +35,9 @@ notifications and `%APPDATA%` access keep working.
   joined to `Win32_LogicalDisk` by volume serial); Windows mounts
   removable drives itself, so there is no `udisksctl` step.
 - **Incremental snapshots** — supported on NTFS (same-volume hard links).
+- **Verify / restore** — `usbackup verify` and `usbackup restore` work
+  offline against a mounted key and only read it; restore writes to a local
+  folder, never to the key.
   If the key is formatted exFAT/FAT32, links fail and the engine falls back
   to copying, which still produces a correct snapshot at more disk cost.
 - **SmartScreen** — release `.exe` files are not code-signed yet;

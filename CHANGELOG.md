@@ -14,6 +14,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`usbackup verify <uuid>`** — re-hashes a snapshot against its index and
+  reports missing, corrupted and unexpected files (exit status 1 on a
+  problem). Checks integrity, not authenticity.
+- **`usbackup restore <uuid>`** — copies a snapshot back out of the key, to
+  the rule's original source folder or `--to <dir>`, with `--keep-existing`
+  to only bring back what is missing. Never writes to the key.
+- **`--dry-run`** — plan a run and report what would be copied and removed
+  without writing anything.
+- **Per-file snapshot index** — `<key>/.usbackup/indexes/<snapshot>.jsonl`
+  holds `{path, len, xxh3}` per file; older keys keep working and simply
+  cannot be verified until the next backup.
 - **`--once`** — back up the keys plugged in right now and exit, for cron
   and systemd timers.
 - **Per-rule snapshot retention** — `snapshot_retention` in `.usbackup.toml`
@@ -21,6 +32,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **No more half-full keys** — a run whose plan does not fit in the
+  destination's free space is refused before the first write, and a snapshot
+  that would not fit leaves no empty directory behind.
+- **Cross-process lock** — two processes (daemon + `--once` timer) can no
+  longer back up the same key at the same time.
 - **Type changes converge** — a file replaced by a directory, or the reverse,
   no longer fails the copy with `EISDIR`/`ENOTDIR`; the destination entry is
   removed first. A destination symlink can no longer redirect a write outside

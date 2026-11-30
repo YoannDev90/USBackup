@@ -41,6 +41,9 @@ access keep working; stdout/stderr go to `~/Library/Logs/usbackup.log`.
   a volume has no UUID) and the USB vendor/product ids from
   `system_profiler SPUSBDataType`; volumes auto-mount under `/Volumes`.
 - **Incremental snapshots** — fully supported (APFS hard links).
+- **Verify / restore** — `usbackup verify` and `usbackup restore` work
+  offline against a mounted key and only read it; restore writes to a local
+  folder, never to the key.
 - **Universal binary** — release builds compile both
   `aarch64-apple-darwin` and `x86_64-apple-darwin` and merge them with
   `lipo`, so one asset runs on every Mac.

@@ -58,6 +58,9 @@ systemctl --user status usbackup.service
   block device node.
 - **Incremental snapshots** — fully supported (hard-link versioning with a
   `latest` symlink).
+- **Verify / restore** — `usbackup verify` and `usbackup restore` work
+  offline against a mounted key and only read it; restore writes to a local
+  folder, never to the key.
 - **Headless** — running without a TTY (e.g. under systemd) queues unknown
   devices as *pending* and raises a desktop notification pointing to
   `usbackup approve <uuid>`.

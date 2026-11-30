@@ -23,6 +23,7 @@ $ usbackup
 - **UUID + VID/PID identification** — each key is matched by filesystem UUID *and* the vendor/product IDs of the device that triggered the event, so a second plugged-in key is never misidentified.
 - **Three device actions** — `Whitelist` (auto-backup), `AskEachTime` (confirm each plug-in), `IgnoreForever` (skip silently).
 - **Incremental snapshots** — hard-link versioning with a `latest` symlink; minimal disk usage, full history. Per-rule retention keeps the N newest snapshots.
+- **Verify and restore** — every snapshot gets a per-file index (`xxh3` + length); `usbackup verify <uuid>` re-hashes it to expose bit rot, `usbackup restore <uuid>` copies it back (to the original folder or `--to <dir>`) and re-checks what it wrote. Both work offline and never write to the key.
 - **Auto-mount / unmount** — `udisksctl` mount on detection on Linux (Windows and macOS mount volumes natively), optional unmount after a successful backup (resolved to the real block device node).
 - **Smart exclusions** — per-rule excludes, bundled defaults, optional `.gitignore` templates fetched from GitHub, and local `.gitignore` detection.
 - **Headless-safe** — without a TTY (systemd, launchd, scheduled task) unknown devices are queued as *pending* and a desktop notification tells you to run `usbackup approve <uuid>`.
@@ -280,6 +281,7 @@ Unit tests cover the HMAC sign/verify round-trip, tamper detection, canonical se
 - [x] Desktop notifications.
 - [x] Device actions: Whitelist / AskEachTime / IgnoreForever.
 - [x] Headless approval via CLI (`approve`, `list-devices`).
+- [x] Restore / verify (`verify`, `restore`, per-file index).
 - [x] Verbose logging (`-v` / `-vv` / `-q` / `RUST_LOG`).
 - [x] Unit tests for crypto and path sanitization.
 - [x] Native sync engine (default backend).
