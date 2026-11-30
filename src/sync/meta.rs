@@ -111,18 +111,21 @@ pub fn copy_metadata(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Apply only the permission bits of `meta` to `path`.
+#[cfg(unix)]
+fn apply_permissions(path: &Path, meta: &PreservedMeta) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Build the permissions from the mode instead of reading the
+    // destination's: `fs::metadata(dst)` would be one extra stat per file, and
+    // `set_mode` overwrites every bit it cares about anyway (type bits are
+    // masked off). The read-only flag is one of those bits on Unix.
+    fs::set_permissions(path, fs::Permissions::from_mode(meta.mode))
+}
+
+#[cfg(not(unix))]
 fn apply_permissions(path: &Path, meta: &PreservedMeta) -> io::Result<()> {
     // Read-only flag, on every platform.
     let mut perms = fs::metadata(path)?.permissions();
     perms.set_readonly(meta.readonly);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Preserve the full mode bits (type bits are masked off by set_mode).
-        perms.set_mode(meta.mode);
-    }
-
     fs::set_permissions(path, perms)
 }
 
