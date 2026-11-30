@@ -642,7 +642,7 @@ async fn run_post_backup_script(script: &str, source: &str, device_name: &str) -
 ///
 /// Extracted from the backup flow so the exact composition backup.rs runs can
 /// be exercised end-to-end in a test (`engine_e2e` below).
-fn run_engine_sync(
+pub(crate) fn run_engine_sync(
     rule: &BackupRule,
     dest: &Path,
     progress: ProgressBar,

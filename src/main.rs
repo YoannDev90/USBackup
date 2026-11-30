@@ -6,7 +6,10 @@ mod handler;
 mod models;
 mod notifications;
 
+#[cfg(test)]
+mod e2e_tests;
 mod run_lock;
+
 #[cfg(test)]
 mod sanitizer_props;
 mod service;
