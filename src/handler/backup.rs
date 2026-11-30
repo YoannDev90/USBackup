@@ -532,16 +532,38 @@ fn get_log_path(device_name: &str) -> PathBuf {
 
 /// Maximum size of a per-device log file before it is rotated to `.1`.
 const MAX_LOG_SIZE: u64 = 10 * 1024 * 1024;
+/// Rotated generations kept per device (`log.1` .. `log.5`).
+const LOG_GENERATIONS: usize = 5;
+
+/// Shift `log` to `log.1`, `log.1` to `log.2`, ... keeping `generations` files.
+///
+/// A missing generation is skipped (the older tail does not exist yet), and any
+/// other error is reported: rotation is best-effort, never fatal for a backup.
+fn rotate(log: &Path, max: u64, generations: usize) -> std::io::Result<()> {
+    if std::fs::metadata(log).map(|m| m.len()).unwrap_or(0) <= max {
+        return Ok(());
+    }
+    for gen in (1..=generations).rev() {
+        let from = if gen == 1 {
+            log.to_path_buf()
+        } else {
+            PathBuf::from(format!("{}.{}", log.display(), gen - 1))
+        };
+        let to = PathBuf::from(format!("{}.{}", log.display(), gen));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 fn append_to_log(device_name: &str, source: &str, content: &str) {
     let log_file = get_log_path(device_name);
 
-    // Simple single-file rotation: keep one previous generation.
-    if let Ok(meta) = std::fs::metadata(&log_file) {
-        if meta.len() > MAX_LOG_SIZE {
-            let rotated = log_file.with_extension("log.1");
-            let _ = std::fs::rename(&log_file, &rotated);
-        }
+    if let Err(e) = rotate(&log_file, MAX_LOG_SIZE, LOG_GENERATIONS) {
+        warn!("Could not rotate log {:?}: {}", log_file, e);
     }
 
     let mut file = match OpenOptions::new().create(true).append(true).open(&log_file) {
@@ -829,7 +851,49 @@ pub(crate) fn sanitize_dest(destination_path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_dest;
+    use super::{rotate, sanitize_dest, LOG_GENERATIONS};
+    use tempfile::tempdir;
+
+    #[test]
+    fn rotation_keeps_five_generations() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("k.log");
+        for i in 0..7 {
+            std::fs::write(&log, format!("generation {i}\n")).unwrap();
+            rotate(&log, 1, LOG_GENERATIONS).unwrap();
+        }
+        assert!(!log.exists());
+        let read = |n: usize| {
+            std::fs::read_to_string(dir.path().join(format!("k.log.{n}")))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(read(1), "generation 6");
+        assert_eq!(read(5), "generation 2");
+        assert!(
+            !dir.path().join("k.log.6").exists(),
+            "only five generations are kept"
+        );
+    }
+
+    #[test]
+    fn rotation_leaves_a_small_log_alone() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("k.log");
+        std::fs::write(&log, b"small").unwrap();
+
+        rotate(&log, 1024, LOG_GENERATIONS).unwrap();
+
+        assert_eq!(std::fs::read(&log).unwrap(), b"small");
+        assert!(!dir.path().join("k.log.1").exists());
+    }
+
+    #[test]
+    fn rotation_on_a_missing_log_is_a_no_op() {
+        let dir = tempdir().unwrap();
+        rotate(&dir.path().join("absent.log"), 1, LOG_GENERATIONS).unwrap();
+    }
 
     #[tokio::test]
     async fn post_backup_script_runs_once_per_rule() {
