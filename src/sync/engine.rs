@@ -121,6 +121,9 @@ pub enum WorkClass {
 /// Progress callback: invoked with a snapshot as each file completes.
 pub type ProgressCallback = Box<dyn Fn(&Progress) + Send + Sync>;
 
+/// Maps an item's relative path to the file its bytes come from.
+pub type SrcResolver = Box<dyn Fn(&Path) -> PathBuf + Send + Sync>;
+
 /// The sync engine: bounded parallel execution of a plan.
 ///
 /// Build once (or use [`SyncEngine::default`]), then call
@@ -144,6 +147,11 @@ pub struct SyncEngine {
     /// from. Set by the snapshot layer; `None` for a normal sync (in which case
     /// a stray `LinkOrCopy` degrades to a copy).
     pub base_root: Option<PathBuf>,
+    /// Optional override for where an item's bytes are read from, given the
+    /// item's relative path. A manifest-mode restore needs it: the files of one
+    /// snapshot live in several snapshot directories. `None` means "join the
+    /// relative path to the source root", which is the normal case.
+    pub src_resolver: Option<SrcResolver>,
     /// Exclusion rules (explicit patterns + `.gitignore`). Entries whose path
     /// or any ancestor directory matches are dropped from the plan, so an
     /// excluded tree is neither copied nor pruned. [`Filter::none`] by default.
@@ -166,6 +174,7 @@ impl Default for SyncEngine {
             durability: Durability::default(),
             progress: None,
             base_root: None,
+            src_resolver: None,
             exclude: Filter::none(),
             protect: vec![
                 PathBuf::from(SNAPSHOT_MANIFEST_DIR),
@@ -186,6 +195,7 @@ impl std::fmt::Debug for SyncEngine {
             .field("durability", &self.durability)
             .field("progress", &self.progress.is_some())
             .field("base_root", &self.base_root)
+            .field("src_resolver", &self.src_resolver.is_some())
             .field("protect", &self.protect)
             .field("cancel", &self.cancel)
             .finish()
@@ -493,6 +503,15 @@ impl SyncEngine {
         item.action == Action::Copy && item.meta.len >= self.bulk_threshold
     }
 
+    /// Where an item's bytes come from: the source root by default, or the
+    /// resolver's answer for a restore that spans several snapshots.
+    fn source_path(&self, src_root: &Path, rel_path: &Path) -> PathBuf {
+        match &self.src_resolver {
+            Some(resolve) => resolve(rel_path),
+            None => src_root.join(rel_path),
+        }
+    }
+
     /// Execute one plan item, updating shared counters and emitting progress.
     /// Never propagates a per-file error — it is counted instead.
     fn execute_item(&self, state: &RunState, src_root: &Path, dst_root: &Path, item: &PlanItem) {
@@ -500,7 +519,7 @@ impl SyncEngine {
             return;
         }
 
-        let src = src_root.join(&item.rel_path);
+        let src = self.source_path(src_root, &item.rel_path);
         let dst = dst_root.join(&item.rel_path);
         let is_file_action = matches!(
             item.action,
@@ -509,6 +528,11 @@ impl SyncEngine {
 
         match item.action {
             Action::Skip => return,
+            Action::Pointer => {
+                // The bytes stay in the base snapshot; only the index records
+                // the reference (the snapshot layer writes it).
+                state.files_pointed.fetch_add(1, Ordering::Relaxed);
+            }
             Action::CreateDir => {
                 // Idempotent; parents are handled by create_dir_all.
                 match fs::create_dir_all(&dst) {
@@ -672,7 +696,7 @@ fn needs_type_change(dst: &Path, action: &Action) -> bool {
     match action {
         Action::CreateDir => !md.is_dir() || md.is_symlink(),
         Action::Copy | Action::LinkOrCopy | Action::Symlink => md.is_dir() && !md.is_symlink(),
-        Action::Remove | Action::Skip => false,
+        Action::Remove | Action::Skip | Action::Pointer => false,
     }
 }
 
@@ -697,6 +721,7 @@ struct RunState {
     bytes_done: AtomicU64,
     files_copied: AtomicU64,
     files_linked: AtomicU64,
+    files_pointed: AtomicU64,
     files_removed: AtomicU64,
     dirs_created: AtomicU64,
     bytes_copied: AtomicU64,
@@ -736,6 +761,7 @@ impl RunState {
             bytes_done: AtomicU64::new(0),
             files_copied: AtomicU64::new(0),
             files_linked: AtomicU64::new(0),
+            files_pointed: AtomicU64::new(0),
             files_removed: AtomicU64::new(0),
             dirs_created: AtomicU64::new(0),
             bytes_copied: AtomicU64::new(0),
@@ -776,6 +802,7 @@ impl RunState {
         Stats {
             files_copied: self.files_copied.load(Ordering::Relaxed),
             files_linked: self.files_linked.load(Ordering::Relaxed),
+            files_pointed: self.files_pointed.load(Ordering::Relaxed),
             files_skipped: self.files_skipped,
             files_removed: self.files_removed.load(Ordering::Relaxed),
             dirs_created: self.dirs_created.load(Ordering::Relaxed),

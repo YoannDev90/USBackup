@@ -72,8 +72,10 @@ pub fn restore_snapshot(
 
     let src_index = scan(&snapshot_dir).map_err(|e| e.to_string())?;
     let dst_index = scan(target).unwrap_or_default();
-    let plan: Vec<PlanItem> = src_index
+    let index = store.load_index(entry).map_err(|e| e.to_string())?;
+    let mut plan: Vec<PlanItem> = src_index
         .iter()
+        .filter(|e| !crate::sync::snapshot::is_store_metadata(&e.rel_path))
         .map(|e| PlanItem {
             rel_path: e.rel_path.clone(),
             meta: e.clone(),
@@ -89,6 +91,28 @@ pub fn restore_snapshot(
         })
         .collect();
 
+    // A snapshot made on a filesystem without hard links holds only pointers
+    // for its unchanged files: their bytes live in the snapshot that wrote
+    // them, which the index names.
+    let mut owners: std::collections::HashMap<PathBuf, PathBuf> = std::collections::HashMap::new();
+    if let Some(lines) = &index {
+        let present: std::collections::HashSet<&Path> =
+            src_index.iter().map(|e| e.rel_path.as_ref()).collect();
+        for line in lines {
+            let rel = PathBuf::from(&line.path);
+            if present.contains(rel.as_path()) || crate::sync::snapshot::is_store_metadata(&rel) {
+                continue;
+            }
+            let kept = keep_existing && dst_index.get(rel.as_path()).is_some();
+            owners.insert(rel.clone(), store.owner_dir(entry, line));
+            plan.push(PlanItem {
+                meta: crate::sync::tree::EntryMeta::file(rel.as_path(), line.len),
+                rel_path: std::sync::Arc::from(rel.as_path()),
+                action: if kept { Action::Skip } else { Action::Copy },
+            });
+        }
+    }
+
     let mut report = RestoreReport {
         snapshot: entry.dir_name.clone(),
         target: target.to_path_buf(),
@@ -97,20 +121,30 @@ pub fn restore_snapshot(
         ..RestoreReport::default()
     };
 
-    let stats = SyncEngine::default()
+    let fallback = snapshot_dir.clone();
+    let engine = SyncEngine {
+        src_resolver: Some(Box::new(move |rel: &Path| {
+            owners
+                .get(rel)
+                .map(|owner| owner.join(rel))
+                .unwrap_or_else(|| fallback.join(rel))
+        })),
+        ..SyncEngine::default()
+    };
+    let stats = engine
         .execute(&snapshot_dir, target, &plan)
         .map_err(|e| e.to_string())?;
     report.files_restored = stats.files_copied;
     report.errors = stats.errors;
 
-    if let Some(index) = store.load_index(entry).map_err(|e| e.to_string())? {
+    if let Some(index) = index.as_ref() {
         // Index paths are `/`-separated; rel_paths use the platform separator.
         let kept: std::collections::HashSet<String> = plan
             .iter()
             .filter(|p| p.action == Action::Skip)
             .map(|p| p.rel_path.to_string_lossy().replace('\\', "/"))
             .collect();
-        for line in &index {
+        for line in index {
             if kept.contains(&line.path) {
                 continue; // deliberately left alone
             }

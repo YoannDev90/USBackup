@@ -43,6 +43,9 @@ pub struct Stats {
     pub files_copied: u64,
     /// Files represented by a hard link to a previous snapshot (cheap).
     pub files_linked: u64,
+    /// Files left in a previous snapshot and referenced from this snapshot's
+    /// index (used where the filesystem cannot hard-link).
+    pub files_pointed: u64,
     /// Files already up to date and skipped.
     pub files_skipped: u64,
     pub files_removed: u64,

@@ -288,8 +288,9 @@ async fn inner_trigger_backup(
         }
 
         // An incremental rule on a filesystem without hard links (FAT32, exFAT)
-        // copies every snapshot in full: say so once, whether the answer comes
-        // from the smart probe or from a direct test.
+        // cannot link an unchanged file, so the snapshot records a pointer in
+        // its index instead: say so once, whether the answer comes from the
+        // smart probe or from a direct test.
         if device_config.backup_rules.iter().any(|r| r.incremental) {
             let hard_links = match &tuning {
                 Some(t) => t.hard_links,
@@ -297,7 +298,7 @@ async fn inner_trigger_backup(
             };
             if !hard_links {
                 warn!(
-                    "Target {:?} does not support hard links: incremental snapshots will copy every file instead of linking it",
+                    "Target {:?} does not support hard links: unchanged files are referenced from the previous snapshot's index instead of being written again (restoring needs usbackup)",
                     usb_path
                 );
             }
@@ -683,8 +684,8 @@ pub(crate) fn run_engine_sync(
             return store.preview(src).map(|p| {
                 (
                     format!(
-                        "DRY RUN: would create snapshot {} with {} file(s) ({} bytes), {} to copy ({} bytes)",
-                        p.dir_name, p.files, p.bytes, p.to_copy_files, p.to_copy
+                        "DRY RUN: would create snapshot {} with {} file(s) ({} bytes), {} to copy ({} bytes), {} reused",
+                        p.dir_name, p.files, p.bytes, p.to_copy_files, p.to_copy, p.to_point
                     ),
                     0,
                 )
@@ -693,10 +694,11 @@ pub(crate) fn run_engine_sync(
         store.create_snapshot(src, &policy).map(|r| {
             (
                 format!(
-                    "snapshot {}: {} copied, {} linked, {} symlinks preserved",
+                    "snapshot {}: {} copied, {} linked, {} reused, {} symlinks preserved",
                     r.dir_name,
                     r.stats.files_copied,
                     r.stats.files_linked,
+                    r.stats.files_pointed,
                     r.stats.symlinks_preserved
                 ),
                 0,

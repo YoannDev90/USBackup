@@ -30,6 +30,11 @@ pub enum Action {
     /// the snapshot layer emits this — [`compare`] diffs a source against a
     /// destination and never links.
     LinkOrCopy,
+    /// Do not write the file at all: the previous snapshot keeps the bytes and
+    /// this snapshot's index records where they are. Emitted instead of
+    /// [`Action::LinkOrCopy`] on a filesystem without hard links (FAT32,
+    /// exFAT), where "incremental" would otherwise mean a full re-copy.
+    Pointer,
     /// Nothing to do: already up to date.
     Skip,
     /// Delete an orphan present only in the destination (prune mode).

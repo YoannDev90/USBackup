@@ -302,6 +302,27 @@ fn bench_snapshot(c: &mut Criterion) {
                 .unwrap()
         });
     });
+
+    // Same tree on a volume without hard links (FAT32, exFAT): the snapshot
+    // writes nothing for unchanged files and only records pointers.
+    let pointer_store = SnapshotStore::new(&dir.path().join("key")).with_hard_links(false);
+    pointer_store
+        .create_snapshot(&src, &RetentionPolicy::default())
+        .unwrap();
+    let report = pointer_store
+        .create_snapshot(&src, &RetentionPolicy::default())
+        .unwrap();
+    eprintln!(
+        "snapshot_pointer: {} bytes written, {} copied, {} reused",
+        report.stats.bytes_copied, report.stats.files_copied, report.stats.files_pointed
+    );
+    group.bench_function("pointer_10k", |b| {
+        b.iter(|| {
+            pointer_store
+                .create_snapshot(&src, &RetentionPolicy::default())
+                .unwrap()
+        });
+    });
     group.finish();
 }
 

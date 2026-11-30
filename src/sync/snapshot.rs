@@ -20,6 +20,17 @@
 //!         img2.jpg  -> copy (changed)
 //! ```
 //!
+//! ## When the volume cannot link (FAT32, exFAT)
+//!
+//! `hard_link` is the cheap primitive, and FAT32/exFAT do not have it. Rather
+//! than rewrite the whole tree for every snapshot, an unchanged file is not
+//! written at all: this snapshot's index records
+//! `from: Some(<snapshot that owns the bytes>)` and nothing else. Reads
+//! (`restore`, `verify`) follow that field; pruning moves the bytes into a
+//! survivor before dropping a snapshot that still owned some. The cost is
+//! that such a snapshot directory is not a complete mirror on its own — the
+//! key needs `usbackup` to read the files it only points at.
+//!
 //! ## Manifest, not symlink
 //!
 //! The manifest (`snapshots.json`) records every snapshot (newest first). It
@@ -42,14 +53,16 @@
 //!
 //! Deleting a snapshot is `remove_dir_all` on its directory — the hard-links
 //! from *other* snapshots to the same inodes stay intact, so survivors are
-//! never disturbed (§8.5).
+//! never disturbed (§8.5). On a link-less volume the doomed snapshot may be the
+//! owner of bytes a survivor points at, so those bytes are copied into a
+//! survivor (one `hard_link`, else a copy) and its pointer is cleared first.
 
 use crate::sync::compare::{bytes_to_copy, classify, Action, PlanItem, Verdict};
 use crate::sync::engine::SyncEngine;
 use crate::sync::error::{Result, SyncError};
 use crate::sync::filter::Filter;
 use crate::sync::progress::Stats;
-use crate::sync::tree::{scan, TreeIndex};
+use crate::sync::tree::{scan, EntryMeta, TreeIndex};
 use chrono::{DateTime, Utc};
 use log::warn;
 use rayon::prelude::*;
@@ -69,6 +82,20 @@ pub const BACKUPS_DIR: &str = crate::sync::engine::SNAPSHOT_BACKUPS_DIR;
 pub const INDEX_DIR: &str = "indexes";
 /// File name of one snapshot's index, inside [`INDEX_DIR`].
 pub const INDEX_FILE: &str = "index.jsonl";
+/// Copy of the index written *inside* the snapshot directory, so a snapshot
+/// stays self-describing (and restorable) if the central index is lost.
+pub const IN_SNAPSHOT_INDEX: &str = ".usbackup-index.jsonl";
+
+/// Whether a path inside a snapshot is store metadata rather than user data
+/// (the in-snapshot index copy). Such paths must never be restored, reported as
+/// extras, or treated as a file of the base snapshot.
+pub fn is_store_metadata(rel_path: &Path) -> bool {
+    rel_path
+        .components()
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().starts_with(".usbackup"))
+        .unwrap_or(false)
+}
 
 /// The manifest: every snapshot, **newest first**.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -108,6 +135,18 @@ pub struct IndexLine {
     pub len: u64,
     /// xxh3 of the content, lowercase hex.
     pub xxh3: String,
+    /// Modification time (ms since the Unix epoch), when known.
+    ///
+    /// A pointer snapshot has no local file to `stat`, so change detection
+    /// compares the source against this instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ms: Option<i64>,
+    /// Snapshot directory that physically holds these bytes, when it is not
+    /// this snapshot's own. Set on filesystems without hard links (FAT32,
+    /// exFAT): the file is not copied again, the index just says where the
+    /// previous snapshot's copy lives. `None` means "this snapshot owns it".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// Retention rules. A snapshot is **kept** if it satisfies *any* configured
@@ -160,6 +199,20 @@ pub struct SnapshotPreview {
     pub to_copy: u64,
     /// Number of files that would be copied rather than linked.
     pub to_copy_files: u64,
+    /// Number of files that would be left in the base snapshot and only
+    /// referenced from this one's index (volume without hard links).
+    pub to_point: u64,
+}
+
+/// What the index writer needs to know about the snapshot this one builds on.
+struct BaseSnapshot<'a> {
+    /// Hashes the base recorded, by relative path.
+    hashes: &'a HashMap<PathBuf, u64>,
+    /// Directory name of the base, used when nothing better is known.
+    name: Option<&'a str>,
+    /// Snapshot that owns each of the base's files (itself, or the one it
+    /// points at).
+    owners: &'a HashMap<PathBuf, String>,
 }
 
 /// Intermediate state of [`SnapshotStore::prepare`].
@@ -167,6 +220,13 @@ struct Prepared {
     manifest: SnapshotManifest,
     src_index: TreeIndex,
     base_dir: Option<PathBuf>,
+    /// Directory name of the base snapshot, recorded as the owner of files
+    /// this snapshot only points at.
+    base_name: Option<String>,
+    /// For each of the base's files, the snapshot that actually owns the bytes.
+    /// A pointer sheet's own pointer must be followed once, so a new pointer
+    /// always names the owner and chains stay one hop deep.
+    base_owners: HashMap<PathBuf, String>,
     dir_name: String,
     plan: Vec<PlanItem>,
     now: DateTime<Utc>,
@@ -192,6 +252,9 @@ pub struct SnapshotStore {
     /// Free-space query for the snapshot volume. A field (rather than a direct
     /// call) so tests can force a full volume without a real one.
     free_bytes_fn: fn(&Path) -> u64,
+    /// Whether the volume can hard-link. `None` probes once on first use;
+    /// tests pin it to exercise both layouts.
+    hard_links: Option<bool>,
 }
 
 impl SnapshotStore {
@@ -206,7 +269,43 @@ impl SnapshotStore {
             engine_params: crate::sync::engine::EngineParams::default(),
             durability: crate::sync::Durability::default(),
             free_bytes_fn: crate::tune::free_bytes,
+            hard_links: None,
         }
+    }
+
+    /// Force the link capability instead of probing the volume (tests, and a
+    /// user who knows their filesystem better than the probe).
+    pub fn with_hard_links(mut self, capable: bool) -> Self {
+        self.hard_links = Some(capable);
+        self
+    }
+
+    /// Whether unchanged files can be hard-linked from the base snapshot.
+    ///
+    /// When they cannot (FAT32, exFAT), the snapshot records a pointer in its
+    /// index instead of rewriting the file — the whole point of manifest mode.
+    ///
+    /// The probe creates two temporary files, so it runs in the closest
+    /// existing ancestor when the store does not exist yet: `--dry-run` must
+    /// not create the store, and a first snapshot copies everything anyway.
+    pub fn link_capable(&self) -> bool {
+        if let Some(v) = self.hard_links {
+            return v;
+        }
+        let mut probe = self.backups_dir.as_path();
+        let dir = loop {
+            if probe.is_dir() {
+                break probe;
+            }
+            match probe.parent() {
+                // Nothing exists on the way up: assume the common case, the
+                // first snapshot copies everything regardless.
+                None => return true,
+                Some(parent) if parent.as_os_str().is_empty() => return true,
+                Some(parent) => probe = parent,
+            }
+        };
+        crate::sync::link::supports_hardlinks(dir)
     }
 
     /// Set the exclusions applied to snapshots this store creates. Without
@@ -248,6 +347,17 @@ impl SnapshotStore {
             .join(format!("{}.jsonl", dir_name))
     }
 
+    /// Directory that physically holds the bytes of `line` in `entry`.
+    ///
+    /// A file this snapshot owns lives in its own directory; a pointer line
+    /// names the snapshot that does.
+    pub fn owner_dir(&self, entry: &SnapshotEntry, line: &IndexLine) -> PathBuf {
+        match &line.from {
+            Some(owner) => self.backups_dir.join(owner),
+            None => self.backups_dir.join(&entry.dir_name),
+        }
+    }
+
     /// Hash the files of a finished snapshot and write its index.
     ///
     /// The plan says what happened to each file, so this needs no rescan. A
@@ -260,16 +370,33 @@ impl SnapshotStore {
         dir_name: &str,
         snapshot_dir: &Path,
         plan: &[PlanItem],
-        base_hashes: &HashMap<PathBuf, u64>,
+        base: BaseSnapshot<'_>,
+        src_root: &Path,
     ) -> Result<String> {
-        let mut lines: Vec<IndexLine> = plan
+        let lines: Vec<IndexLine> = plan
             .par_iter()
-            .filter(|item| matches!(item.action, Action::Copy | Action::LinkOrCopy))
+            .filter(|item| {
+                matches!(
+                    item.action,
+                    Action::Copy | Action::LinkOrCopy | Action::Pointer
+                )
+            })
             .map(|item| {
-                let hash = match base_hashes.get(item.rel_path.as_ref()) {
+                let pointer = item.action == Action::Pointer;
+                // Only a file we did not write inherits the base hash; a copied
+                // file has new content and must be read, even when the path is
+                // in the base index (that is the "unchanged name, changed
+                // content" case).
+                let reused = pointer || item.action == Action::LinkOrCopy;
+                let hash = match base.hashes.get(item.rel_path.as_ref()).filter(|_| reused) {
                     Some(hash) => *hash,
                     None => {
-                        let path = snapshot_dir.join(item.rel_path.as_ref());
+                        // A pointer has no bytes of its own; the source holds
+                        // the same content, and reading it beats reading the
+                        // key. This only happens when the base predates
+                        // indexes.
+                        let root = if pointer { src_root } else { snapshot_dir };
+                        let path = root.join(item.rel_path.as_ref());
                         crate::sync::digest::hash_file(&path)
                             .map_err(|e| SyncError::io(&path, e))?
                             .0
@@ -278,25 +405,27 @@ impl SnapshotStore {
                 Ok(IndexLine {
                     path: item.rel_path.to_string_lossy().replace('\\', "/"),
                     len: item.meta.len,
+                    mtime_ms: item
+                        .meta
+                        .mtime
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_millis() as i64),
                     xxh3: format!("{:016x}", hash),
+                    from: if pointer {
+                        base.owners
+                            .get(item.rel_path.as_ref())
+                            .cloned()
+                            .or_else(|| base.name.map(str::to_string))
+                    } else {
+                        None
+                    },
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        // Stable order: the index is a text file a user may diff between
-        // snapshots, and a HashMap's order is not.
-        lines.sort_by(|a, b| a.path.cmp(&b.path));
-        let json: String = lines
-            .iter()
-            .map(|l| serde_json::to_string(l).map(|s| s + "\n"))
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|e| SyncError::io(&self.manifest_path, io::Error::other(e)))?;
-        let path = self.index_path(dir_name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| SyncError::io(parent, e))?;
-        }
-        let tmp = path.with_extension("jsonl.tmp");
-        fs::write(&tmp, json).map_err(|e| SyncError::io(&tmp, e))?;
-        fs::rename(&tmp, &path).map_err(|e| SyncError::io(&path, e))?;
+        // The index is a text file a user may diff between snapshots, and a
+        // HashMap's order is not: `write_index_lines` sorts.
+        self.write_index_lines(dir_name, &lines)?;
         Ok(INDEX_FILE.to_string())
     }
 
@@ -321,12 +450,27 @@ impl SnapshotStore {
     }
 
     /// Load the index of `entry`, or `None` when it predates indexes.
+    ///
+    /// Falls back to the copy stored inside the snapshot directory when the
+    /// central index is gone, so a damaged `.usbackup/` never makes a snapshot
+    /// unreadable.
     pub fn load_index(&self, entry: &SnapshotEntry) -> Result<Option<Vec<IndexLine>>> {
         if entry.index.is_none() {
             return Ok(None);
         }
-        let path = self.index_path(&entry.dir_name);
-        let text = fs::read_to_string(&path).map_err(|e| SyncError::io(&path, e))?;
+        let central = self.index_path(&entry.dir_name);
+        let inside = self
+            .backups_dir
+            .join(&entry.dir_name)
+            .join(IN_SNAPSHOT_INDEX);
+        let (path, text) = match fs::read_to_string(&central) {
+            Ok(text) => (central, text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && inside.is_file() => {
+                let text = fs::read_to_string(&inside).map_err(|e| SyncError::io(&inside, e))?;
+                (inside, text)
+            }
+            Err(e) => return Err(SyncError::io(&central, e)),
+        };
         let mut lines = Vec::new();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             lines.push(serde_json::from_str(line).map_err(|e| {
@@ -361,7 +505,7 @@ impl SnapshotStore {
         let mut tmp = self.manifest_path.as_os_str().to_os_string();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, json).map_err(|e| SyncError::io(&tmp, e))?;
+        fs::write(&tmp, &json).map_err(|e| SyncError::io(&tmp, e))?;
         fs::rename(&tmp, &self.manifest_path).map_err(|e| SyncError::io(&self.manifest_path, e))?;
         Ok(())
     }
@@ -421,7 +565,10 @@ impl SnapshotStore {
             (src, base)
         });
         let mut src_index = src_index?;
-        let base_index = base_index?;
+        let mut base_index = base_index?;
+        // The in-snapshot index copy is store metadata, not a file of the tree.
+        src_index.retain(|meta| !is_store_metadata(&meta.rel_path));
+        base_index.retain(|meta| !is_store_metadata(&meta.rel_path));
         // Drop excluded entries (the rule's --exclude patterns and .gitignore)
         // so a snapshot mirrors what a filtered rsync incremental would copy.
         // Filtering the index -- not the plan -- keeps the manifest's
@@ -433,13 +580,43 @@ impl SnapshotStore {
                 .is_excluded_deep_cached(&meta.rel_path, meta.is_dir, &mut excluded_cache)
         });
 
+        let pointers = !self.link_capable();
+        // A pointer snapshot leaves the files where they are, so the base scan
+        // no longer sees them. The base *index* knows their length and mtime,
+        // which is what change detection needs: without this every pointer
+        // snapshot would look like a tree full of new files.
+        let mut base_owners: HashMap<PathBuf, String> = HashMap::new();
+        if pointers {
+            if let Some(entry) = manifest.snapshots.first() {
+                for line in self.load_index(entry)?.unwrap_or_default() {
+                    let rel = PathBuf::from(&line.path);
+                    base_owners.insert(
+                        rel.clone(),
+                        line.from.clone().unwrap_or_else(|| entry.dir_name.clone()),
+                    );
+                    if base_index.get(rel.as_path()).is_some() {
+                        continue;
+                    }
+                    let Some(ms) = line.mtime_ms else { continue };
+                    let mtime =
+                        std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64);
+                    base_index.insert(EntryMeta::file_at(rel.as_path(), line.len, mtime));
+                }
+            }
+        }
+
         let now = Utc::now();
         let dir_name = self.unique_dir_name(&manifest, now);
-        let plan = build_snapshot_plan(&src_index, &base_index);
+        let base_name = manifest.snapshots.first().map(|e| e.dir_name.clone());
+        // No hard links (FAT32, exFAT): an unchanged file is not rewritten,
+        // this snapshot's index just points at the base's copy.
+        let plan = build_snapshot_plan(&src_index, &base_index, pointers);
         Ok(Prepared {
             manifest,
             src_index,
             base_dir,
+            base_name,
+            base_owners,
             dir_name,
             plan,
             now,
@@ -466,6 +643,11 @@ impl SnapshotStore {
                 .iter()
                 .filter(|p| p.action == Action::Copy)
                 .count() as u64,
+            to_point: prepared
+                .plan
+                .iter()
+                .filter(|p| p.action == Action::Pointer)
+                .count() as u64,
         })
     }
 
@@ -484,6 +666,8 @@ impl SnapshotStore {
             mut manifest,
             src_index,
             base_dir,
+            base_name,
+            base_owners,
             dir_name,
             plan,
             now,
@@ -529,7 +713,17 @@ impl SnapshotStore {
         // re-reads later, and what makes bit rot visible. Linked files inherit
         // the base index's hash, so this is mostly free for an unchanged tree.
         let base_hashes = self.base_hashes(&manifest);
-        let index = match self.write_index(&dir_name, &new_dir, &plan, &base_hashes) {
+        let index = match self.write_index(
+            &dir_name,
+            &new_dir,
+            &plan,
+            BaseSnapshot {
+                hashes: &base_hashes,
+                name: base_name.as_deref(),
+                owners: &base_owners,
+            },
+            src_root,
+        ) {
             Ok(name) => Some(name),
             Err(e) => {
                 if let Err(rm) = fs::remove_dir_all(&new_dir) {
@@ -610,13 +804,17 @@ impl SnapshotStore {
     ) -> Result<Vec<String>> {
         let mut removed = Vec::new();
         for i in self.retention_indices(manifest, policy) {
-            let dir = self.backups_dir.join(&manifest.snapshots[i].dir_name);
+            let gone = manifest.snapshots[i].clone();
+            // Newer snapshots may only *point* at this one's files: move the
+            // references before the bytes disappear.
+            self.detach_pointers(manifest, &gone)?;
+            let dir = self.backups_dir.join(&gone.dir_name);
             match fs::remove_dir_all(&dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {} // already gone
                 Err(e) => return Err(SyncError::io(&dir, e)),       // entry stays: dir still exists
             }
-            let gone = manifest.snapshots.remove(i);
+            manifest.snapshots.remove(i);
             // The index is metadata for a directory that no longer exists.
             let index = self.index_path(&gone.dir_name);
             match fs::remove_file(&index) {
@@ -628,12 +826,116 @@ impl SnapshotStore {
         }
         Ok(removed)
     }
+
+    /// Make every survivor stop pointing at `gone`, before its directory is
+    /// deleted.
+    ///
+    /// Two cases, and only the second writes data:
+    ///
+    /// * `gone` itself only pointed at an older snapshot: the survivor's
+    ///   pointer is redirected there — a text edit.
+    /// * `gone` owned the bytes: they are moved into the survivor (hard link
+    ///   where possible, a copy otherwise) and the survivor owns them from then
+    ///   on. With `keep_last(N)` this happens once every N snapshots, for the
+    ///   data the oldest snapshot still held.
+    ///
+    /// On failure nothing is removed and `gone` stays recorded, so a full disk
+    /// cannot turn a prune into data loss.
+    fn detach_pointers(&self, manifest: &SnapshotManifest, gone: &SnapshotEntry) -> Result<()> {
+        let gone_dir = self.backups_dir.join(&gone.dir_name);
+        let gone_owner: HashMap<String, Option<String>> = match self.load_index(gone)? {
+            Some(lines) => lines
+                .into_iter()
+                .map(|line| (line.path, line.from))
+                .collect(),
+            None => HashMap::new(),
+        };
+
+        let mut buf = vec![0u8; 1024 * 1024];
+        for entry in &manifest.snapshots {
+            if entry.dir_name == gone.dir_name {
+                continue;
+            }
+            let Some(lines) = self.load_index(entry)? else {
+                continue;
+            };
+            if !lines
+                .iter()
+                .any(|line| line.from.as_deref() == Some(gone.dir_name.as_str()))
+            {
+                continue;
+            }
+
+            let mut updated = lines.clone();
+            let mut dirty = false;
+            for line in &mut updated {
+                if line.from.as_deref() != Some(gone.dir_name.as_str()) {
+                    continue;
+                }
+                dirty = true;
+                match gone_owner.get(&line.path) {
+                    // The doomed snapshot did not own the bytes: follow its
+                    // pointer, one text edit, no I/O on the key.
+                    Some(Some(older)) => line.from = Some(older.clone()),
+                    // It owned them: the survivor takes them over.
+                    _ => {
+                        let src = gone_dir.join(&line.path);
+                        let dst = self.backups_dir.join(&entry.dir_name).join(&line.path);
+                        if let Some(parent) = dst.parent() {
+                            fs::create_dir_all(parent).map_err(|e| SyncError::io(parent, e))?;
+                        }
+                        if fs::hard_link(&src, &dst).is_err() {
+                            crate::sync::copy::copy_file_atomic(&src, &dst, &mut buf)?;
+                        }
+                        line.from = None;
+                    }
+                }
+            }
+            if dirty {
+                self.write_index_lines(&entry.dir_name, &updated)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Serialise `lines` as snapshot `dir_name`'s index (central copy plus the
+    /// in-snapshot copy).
+    fn write_index_lines(&self, dir_name: &str, lines: &[IndexLine]) -> Result<()> {
+        let mut sorted = lines.to_vec();
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+        let json: String = sorted
+            .iter()
+            .map(|l| serde_json::to_string(l).map(|s| s + "\n"))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| SyncError::io(&self.manifest_path, io::Error::other(e)))?;
+        let path = self.index_path(dir_name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| SyncError::io(parent, e))?;
+        }
+        let tmp = path.with_extension("jsonl.tmp");
+        fs::write(&tmp, &json).map_err(|e| SyncError::io(&tmp, e))?;
+        fs::rename(&tmp, &path).map_err(|e| SyncError::io(&path, e))?;
+        let inside = self.backups_dir.join(dir_name).join(IN_SNAPSHOT_INDEX);
+        if let Err(e) = fs::write(&inside, &json) {
+            warn!("Failed to write in-snapshot index {:?}: {}", inside, e);
+        }
+        Ok(())
+    }
 }
 
 /// Build the snapshot plan from the source and base indices: directories are
 /// created, symlinks recreated, files hard-linked when unchanged against the
 /// base and copied otherwise.
-pub fn build_snapshot_plan(src_index: &TreeIndex, base_index: &TreeIndex) -> Vec<PlanItem> {
+///
+/// With `pointers`, an unchanged file becomes [`Action::Pointer`] instead of a
+/// link: nothing is written, the index records the base snapshot as the owner
+/// of the bytes. That is how a filesystem without hard links still gets an
+/// incremental snapshot.
+pub fn build_snapshot_plan(
+    src_index: &TreeIndex,
+    base_index: &TreeIndex,
+    pointers: bool,
+) -> Vec<PlanItem> {
     src_index
         .iter()
         .map(|entry| {
@@ -643,7 +945,11 @@ pub fn build_snapshot_plan(src_index: &TreeIndex, base_index: &TreeIndex) -> Vec
                 Action::Symlink
             } else if classify(entry, base_index.get(&entry.rel_path)) == Verdict::Unchanged {
                 // Same size + mtime vs the base snapshot: link it, don't copy.
-                Action::LinkOrCopy
+                if pointers {
+                    Action::Pointer
+                } else {
+                    Action::LinkOrCopy
+                }
             } else {
                 Action::Copy
             };
@@ -1023,6 +1329,233 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_file_records_its_new_hash() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path());
+        store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+
+        fs::write(src.join("root.txt"), b"top, revised").unwrap();
+        let b = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+        assert_eq!(b.stats.files_copied, 1, "only the changed file is written");
+
+        // The new content must be hashed, not inherited from the base index:
+        // same path, new bytes.
+        let report =
+            crate::handler::verify::verify_snapshot(dir.path(), Some(&b.dir_name)).unwrap();
+        assert!(report.ok(), "{report:?}");
+    }
+
+    #[test]
+    fn pointer_mode_writes_nothing_for_unchanged_files() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        // A key whose filesystem cannot hard-link (FAT32, exFAT).
+        let store = SnapshotStore::new(dir.path()).with_hard_links(false);
+        let policy = RetentionPolicy::default();
+
+        let a = store.create_snapshot(&src, &policy).unwrap();
+        let b = store.create_snapshot(&src, &policy).unwrap();
+        // A third, unchanged snapshot must point at the snapshot that owns the
+        // bytes, not at the second one: otherwise a restore would have to
+        // follow a chain.
+        let c = store.create_snapshot(&src, &policy).unwrap();
+
+        assert_eq!(b.stats.files_copied, 0, "nothing is copied");
+        assert_eq!(b.stats.bytes_copied, 0, "nothing is written");
+        assert_eq!(b.stats.files_linked, 0, "the volume cannot link");
+        assert!(b.stats.files_pointed >= 3, "the three files are reused");
+
+        // The second snapshot holds no file data, only the directories and its
+        // own index copy.
+        let b_dir = store.backups_dir.join(&b.dir_name);
+        assert!(!b_dir.join("root.txt").exists());
+        assert!(!b_dir.join("docs/a.txt").exists());
+        assert!(b_dir
+            .join(crate::sync::snapshot::IN_SNAPSHOT_INDEX)
+            .is_file());
+
+        // Every file line names the snapshot that owns the bytes.
+        let manifest = store.load().unwrap();
+        for entry in manifest
+            .snapshots
+            .iter()
+            .filter(|e| e.dir_name != a.dir_name && e.dir_name != c.dir_name)
+        {
+            let lines = store.load_index(entry).unwrap().unwrap();
+            assert!(!lines.is_empty());
+            for line in &lines {
+                assert_eq!(
+                    line.from.as_deref(),
+                    Some(a.dir_name.as_str()),
+                    "{} should point at the first snapshot",
+                    line.path
+                );
+                assert!(line.mtime_ms.is_some(), "{} needs an mtime", line.path);
+                assert_eq!(
+                    store.owner_dir(entry, line),
+                    store.backups_dir.join(&a.dir_name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_mode_restores_the_content_of_each_snapshot() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path()).with_hard_links(false);
+        let policy = RetentionPolicy::default();
+
+        let a = store.create_snapshot(&src, &policy).unwrap();
+        // Change one file, add another: still only those two are written.
+        fs::write(src.join("docs/a.txt"), b"alpha v2").unwrap();
+        fs::write(src.join("new.txt"), b"new").unwrap();
+        let b = store.create_snapshot(&src, &policy).unwrap();
+        assert_eq!(b.stats.files_copied, 2);
+        assert!(b.stats.files_pointed >= 2);
+
+        let outs = tempdir().unwrap();
+        for (snapshot, want) in [(&a.dir_name, "alpha"), (&b.dir_name, "alpha v2")] {
+            let out = outs.path().join(format!("out-{snapshot}"));
+            let report =
+                crate::handler::restore::restore_snapshot(dir.path(), &out, Some(snapshot), false)
+                    .unwrap();
+            assert!(report.ok(), "restore of {snapshot} must verify: {report:?}");
+            assert_eq!(fs::read_to_string(out.join("docs/a.txt")).unwrap(), want);
+            assert_eq!(fs::read_to_string(out.join("root.txt")).unwrap(), "top");
+            assert!(
+                !out.join(crate::sync::snapshot::IN_SNAPSHOT_INDEX).exists(),
+                "the in-snapshot index is not user data"
+            );
+            // The file the second snapshot added only exists there.
+            assert_eq!(
+                out.join("new.txt").is_file(),
+                snapshot == &b.dir_name,
+                "new.txt belongs to the second snapshot only"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_mode_verify_follows_the_owner() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path()).with_hard_links(false);
+        store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+        let b = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+
+        let report =
+            crate::handler::verify::verify_snapshot(dir.path(), Some(&b.dir_name)).unwrap();
+        assert!(report.ok(), "{report:?}");
+        assert!(
+            report.extra.is_empty(),
+            "no store metadata counted as extra"
+        );
+        assert!(report.checked >= 3);
+    }
+
+    #[test]
+    fn pointer_mode_prune_keeps_survivors_restorable() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path()).with_hard_links(false);
+
+        let a = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+        let b = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+        // keep_last(1): the first snapshot owns every byte the second one points
+        // at, so pruning it forces the survivor to take the data over.
+        let c = store
+            .create_snapshot(&src, &RetentionPolicy::keep_last(1))
+            .unwrap();
+        assert_eq!(c.removed.len(), 2);
+        assert!(!store.backups_dir.join(&a.dir_name).exists());
+        assert!(!store.backups_dir.join(&b.dir_name).exists());
+
+        let survivor = store.backups_dir.join(&c.dir_name);
+        assert!(
+            survivor.join("root.txt").is_file(),
+            "the survivor must own the bytes it needs"
+        );
+        let report = crate::handler::verify::verify_snapshot(dir.path(), None).unwrap();
+        assert!(report.ok(), "{report:?}");
+
+        let out = tempdir().unwrap();
+        let restored =
+            crate::handler::restore::restore_snapshot(dir.path(), out.path(), None, false).unwrap();
+        assert!(restored.ok(), "{restored:?}");
+        assert_eq!(
+            fs::read_to_string(out.path().join("docs/b.txt")).unwrap(),
+            "beta"
+        );
+    }
+
+    #[test]
+    fn pointer_mode_prune_of_the_owner_keeps_newer_chains_readable() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path()).with_hard_links(false);
+
+        let a = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+        // Snapshot 2 owns the new a.txt and points at snapshot 1 for the rest.
+        fs::write(src.join("docs/a.txt"), b"alpha v2").unwrap();
+        let b = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+        // Snapshot 3 is a pure pointer sheet, chaining through snapshot 2.
+        let _c = store
+            .create_snapshot(&src, &RetentionPolicy::keep_last(2))
+            .unwrap();
+
+        assert!(
+            !store.backups_dir.join(&a.dir_name).exists(),
+            "owner pruned"
+        );
+        assert!(store.backups_dir.join(&b.dir_name).exists());
+
+        // The survivor took over the bytes it only referenced, and both it and
+        // the newer chain still restore the right content per snapshot.
+        let report =
+            crate::handler::verify::verify_snapshot(dir.path(), Some(&b.dir_name)).unwrap();
+        assert!(report.ok(), "{report:?}");
+        let out = tempdir().unwrap();
+        let restored = crate::handler::restore::restore_snapshot(
+            dir.path(),
+            out.path(),
+            Some(&b.dir_name),
+            false,
+        )
+        .unwrap();
+        assert!(restored.ok(), "{restored:?}");
+        assert_eq!(
+            fs::read_to_string(out.path().join("docs/a.txt")).unwrap(),
+            "alpha v2"
+        );
+        let newest = crate::handler::verify::verify_snapshot(dir.path(), None).unwrap();
+        assert!(newest.ok(), "{newest:?}");
+    }
+
+    #[test]
     fn retention_without_rules_keeps_all() {
         let dir = tempdir().unwrap();
         let src = dir.path().join("src");
@@ -1101,12 +1634,12 @@ mod tests {
         let src_index = scan(&src).unwrap();
 
         // Empty base: everything that is a file must be Copy.
-        let plan = build_snapshot_plan(&src_index, &TreeIndex::default());
+        let plan = build_snapshot_plan(&src_index, &TreeIndex::default(), false);
         let copies = plan.iter().filter(|p| p.action == Action::Copy).count();
         assert_eq!(copies, 3, "no base -> all files copied");
 
         // Base == src (same index): files are unchanged -> LinkOrCopy.
-        let plan2 = build_snapshot_plan(&src_index, &src_index);
+        let plan2 = build_snapshot_plan(&src_index, &src_index, false);
         let links = plan2
             .iter()
             .filter(|p| p.action == Action::LinkOrCopy)

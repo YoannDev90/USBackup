@@ -92,7 +92,9 @@ pub fn verify_snapshot(store_root: &Path, snapshot: Option<&str>) -> Result<Veri
 
     for line in &index {
         report.checked += 1;
-        match digest::hash_file(&dir.join(&line.path)) {
+        // On a filesystem without hard links a line may point at the snapshot
+        // that owns the bytes; check the bytes where they actually are.
+        match digest::hash_file(&store.owner_dir(entry, line).join(&line.path)) {
             Ok((hash, len)) => {
                 if len != line.len || format!("{:016x}", hash) != line.xxh3 {
                     report.mismatched.push(line.path.clone());
@@ -108,7 +110,10 @@ pub fn verify_snapshot(store_root: &Path, snapshot: Option<&str>) -> Result<Veri
     let known: HashSet<&str> = index.iter().map(|l| l.path.as_str()).collect();
     if let Ok(tree) = tree::scan(&dir) {
         for entry in tree.iter() {
-            if entry.is_dir || entry.is_symlink {
+            if entry.is_dir
+                || entry.is_symlink
+                || crate::sync::snapshot::is_store_metadata(&entry.rel_path)
+            {
                 continue;
             }
             let path = entry.rel_path.to_string_lossy().replace('\\', "/");

@@ -38,6 +38,29 @@ pub struct EntryMeta {
     pub link_target: Option<PathBuf>,
 }
 
+impl EntryMeta {
+    /// A regular file entry with just its path and length.
+    ///
+    /// Used by a manifest-mode restore, where a pointed file has no local
+    /// metadata of its own: the bytes (and their mtime) come from the snapshot
+    /// that owns them.
+    pub fn file(rel_path: &Path, len: u64) -> Self {
+        EntryMeta::file_at(rel_path, len, std::time::UNIX_EPOCH)
+    }
+
+    /// A regular file entry with its path, length and known modification time.
+    pub fn file_at(rel_path: &Path, len: u64, mtime: std::time::SystemTime) -> Self {
+        EntryMeta {
+            rel_path: Arc::from(rel_path),
+            len,
+            mtime,
+            is_dir: false,
+            is_symlink: false,
+            link_target: None,
+        }
+    }
+}
+
 /// An indexed tree: relative path → metadata. The key and the entry's
 /// `rel_path` are the same `Arc<Path>`.
 #[derive(Debug, Default)]
