@@ -220,6 +220,10 @@ Commands (default = daemon):
   verify <uuid> [--snapshot <name|latest>]
                             Re-hash a snapshot on the key and report files
                             that are missing, corrupted or unexpected
+  restore <uuid> [--snapshot <name|latest>] [--dest <path>]
+                 [--to <dir>] [--keep-existing]
+                            Copy a snapshot back out of the key; the target
+                            defaults to the rule's original source folder
   --once                    Back up the keys plugged in right now, then exit
   --dry-run                 Plan the run, report what would change, write nothing
   --install-service         Install and enable the background service
@@ -247,6 +251,8 @@ usbackup --once                       # one-shot run for a cron/timer job
 usbackup --once --dry-run -v          # show what a run would copy and remove
 usbackup verify ABCD-1234             # check the newest snapshot on the key
 usbackup verify ABCD-1234 --snapshot 2026-11-30_09-12-00
+usbackup restore ABCD-1234 --to ~/recovered     # newest snapshot, elsewhere
+usbackup restore ABCD-1234 --keep-existing      # only bring back what is missing
 usbackup --install-service            # set up the background service
 ```
 

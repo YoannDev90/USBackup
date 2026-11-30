@@ -32,6 +32,10 @@ Commands (default = daemon):
   verify <uuid> [--snapshot <name|latest>]
                             Re-hash a snapshot on the key and report files
                             that are missing, corrupted or unexpected
+  restore <uuid> [--snapshot <name|latest>] [--dest <path>]
+                 [--to <dir>] [--keep-existing]
+                            Copy a snapshot back out of the key; the target
+                            defaults to the rule's original source folder
   --once                    Back up the keys plugged in right now, then exit
   --dry-run                 Plan the run and report what would change; write
                             nothing (combine with --once or the daemon)
@@ -152,6 +156,65 @@ async fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error + S
 
     if all_ok {
         println!("OK");
+        Ok(())
+    } else {
+        std::process::exit(1);
+    }
+}
+
+/// `usbackup restore <uuid> [--snapshot <name|latest>] [--dest <path>]
+/// [--to <dir>] [--keep-existing]`.
+///
+/// Copies a snapshot out of the key. Defaults to the newest snapshot and to the
+/// rule's original source folder, so the common case is `usbackup restore UUID`.
+async fn cmd_restore(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let uuid = args.first().ok_or(
+        "usage: usbackup restore <uuid> [--snapshot <name|latest>] [--dest <path>] [--to <dir>] [--keep-existing]",
+    )?;
+    let mut snapshot = None;
+    let mut dest = None;
+    let mut to: Option<std::path::PathBuf> = None;
+    let mut keep_existing = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--snapshot" => {
+                snapshot = args.get(i + 1).map(|s| s.as_str());
+                i += 2;
+            }
+            "--dest" => {
+                dest = args.get(i + 1).map(|s| s.as_str());
+                i += 2;
+            }
+            "--to" => {
+                to = args.get(i + 1).map(std::path::PathBuf::from);
+                i += 2;
+            }
+            "--keep-existing" => {
+                keep_existing = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument '{}' for restore", other).into()),
+        }
+    }
+
+    let report = crate::handler::restore_device(uuid, dest, snapshot, to.as_deref(), keep_existing)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
+    println!(
+        "restored {} to {}: {} file(s), {} bytes, {} kept, {} error(s)",
+        report.snapshot,
+        report.target.display(),
+        report.files_restored,
+        report.bytes,
+        report.files_kept,
+        report.errors
+    );
+    for path in &report.mismatched {
+        println!("  CORRUPTED {}", path);
+    }
+    if report.ok() {
         Ok(())
     } else {
         std::process::exit(1);
@@ -535,6 +598,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some("--install-service") => service::install(),
         Some("approve") => cmd_approve(&rest[1..]).await,
         Some("verify") => cmd_verify(&rest[1..]).await,
+        Some("restore") => cmd_restore(&rest[1..]).await,
         Some("list-devices") => {
             cmd_list_devices();
             Ok(())

@@ -1,9 +1,11 @@
 pub mod backup;
 pub mod github;
+pub mod restore;
 pub mod verify;
 pub mod wizard;
 
 pub use backup::trigger_backup_by_uuid;
+pub use restore::restore_device;
 pub use verify::verify_device;
 pub use wizard::run_wizard;
 
