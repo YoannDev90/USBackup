@@ -14,6 +14,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The flush pass runs in parallel** — the end-of-run fsync of every written
+  file and directory is now spread over the metadata pool instead of being
+  issued one after another, and both scans of a run (source and destination)
+  run concurrently. A 10k-small-file copy went from 13.3 s to 3.9 s and an
+  unchanged re-run from 136 ms to 91 ms.
+- **Each path is indexed once** — the scan index shares one `Arc<Path>` between
+  its key and its entry instead of keeping two copies, and plan items clone a
+  refcount instead of the string.
 - **The native sync engine is the only backend** — `rsync` is no longer
   required or invoked; the `sync-engine` cargo feature is an accepted no-op
   so existing build scripts keep working. Incremental snapshots now use
@@ -21,6 +29,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`durability` per rule** — `none`, `batched_final` (default), `volume`
+  (one `syncfs` per run, Linux) and `per_file`, asked for by the wizard and
+  stored in `.usbackup.toml`. On a 10k-file copy `volume` costs 0.7 s against
+  4.1 s for one fsync per file.
+- **A warning when snapshots cannot link** — an incremental rule on FAT32 or
+  exFAT now says up front that every snapshot will be a full copy.
 - **`usbackup verify <uuid>`** — re-hashes a snapshot against its index and
   reports missing, corrupted and unexpected files (exit status 1 on a
   problem). Checks integrity, not authenticity.
