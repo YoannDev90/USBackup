@@ -297,6 +297,22 @@ impl SyncEngine {
         let meta_pool = self.build_pool(self.metadata_concurrency, src_root)?;
         let bulk_pool = self.build_pool(self.bulk_concurrency, src_root)?;
 
+        // --- Phase 0: clear type changes (file <-> dir <-> symlink) ---------
+        // `create_dir_all`, `rename` and `symlink` cannot replace an entry of a
+        // different kind. Remove the old entry first, in one place, so the
+        // concurrent phases never observe a half-changed tree.
+        let type_changes: Vec<&PlanItem> = plan
+            .iter()
+            .filter(|i| needs_type_change(&dst_root.join(&i.rel_path), &i.action))
+            .collect();
+        if !type_changes.is_empty() {
+            meta_pool.install(|| {
+                type_changes.into_par_iter().for_each(|item| {
+                    remove_entry(&dst_root.join(&item.rel_path));
+                });
+            });
+        }
+
         // --- Phase A: directories first, fully completed (§6.4) -------------
         let dirs: Vec<&PlanItem> = plan
             .iter()
@@ -524,6 +540,20 @@ fn insert_ancestors(set: &mut HashSet<PathBuf>, path: &Path) {
         if !ancestor.as_os_str().is_empty() {
             set.insert(ancestor.to_path_buf());
         }
+    }
+}
+
+/// Whether `dst` must be removed before `action` can be applied because it is
+/// of the wrong kind (a file where a directory is needed, or vice versa).
+fn needs_type_change(dst: &Path, action: &Action) -> bool {
+    let md = match fs::symlink_metadata(dst) {
+        Ok(md) => md,
+        Err(_) => return false,
+    };
+    match action {
+        Action::CreateDir => !md.is_dir() || md.is_symlink(),
+        Action::Copy | Action::LinkOrCopy | Action::Symlink => md.is_dir() && !md.is_symlink(),
+        Action::Remove | Action::Skip => false,
     }
 }
 
@@ -896,6 +926,65 @@ mod tests {
             dst.join(".usbackup/snapshots.json").exists(),
             "a plain mirror must not delete the snapshot manifest"
         );
+    }
+
+    #[test]
+    fn file_becomes_directory() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(src.join("a")).unwrap();
+        fs::write(src.join("a/f.txt"), b"new").unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("a"), b"old").unwrap();
+
+        let stats = SyncEngine::default().run(&src, &dst, false).unwrap();
+
+        assert!(dst.join("a").is_dir());
+        assert_eq!(fs::read(dst.join("a/f.txt")).unwrap(), b"new");
+        assert_eq!(stats.errors, 0);
+    }
+
+    #[test]
+    fn directory_becomes_file() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a"), b"new").unwrap();
+        fs::create_dir_all(dst.join("a")).unwrap();
+        fs::write(dst.join("a/old.txt"), b"old").unwrap();
+
+        let stats = SyncEngine::default().run(&src, &dst, false).unwrap();
+
+        assert!(dst.join("a").is_file());
+        assert_eq!(fs::read(dst.join("a")).unwrap(), b"new");
+        assert_eq!(stats.errors, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_symlink_is_replaced_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/f.txt"), b"payload").unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, dst.join("sub")).unwrap();
+
+        SyncEngine::default().run(&src, &dst, false).unwrap();
+
+        assert!(
+            !outside.join("f.txt").exists(),
+            "a destination symlink must not redirect writes outside the destination root"
+        );
+        assert!(!fs::symlink_metadata(dst.join("sub")).unwrap().is_symlink());
+        assert_eq!(fs::read(dst.join("sub/f.txt")).unwrap(), b"payload");
     }
 
     #[test]
