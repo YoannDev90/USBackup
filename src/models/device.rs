@@ -23,6 +23,10 @@ pub struct BackupRule {
     pub post_backup_script: Option<String>,
     #[serde(default)]
     pub unmount_after: bool,
+    /// When the written data is forced to the device. Absent from the config
+    /// means [`crate::sync::Durability::BatchedFinal`].
+    #[serde(default, skip_serializing_if = "crate::sync::Durability::is_default")]
+    pub durability: crate::sync::Durability,
 }
 
 fn default_delete() -> bool {

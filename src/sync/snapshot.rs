@@ -184,6 +184,9 @@ pub struct SnapshotStore {
     filter: Filter,
     /// Tunable engine knobs applied to the snapshot copy.
     engine_params: crate::sync::engine::EngineParams,
+    /// Durability applied to the snapshot copy (default
+    /// [`crate::sync::Durability::BatchedFinal`]).
+    durability: crate::sync::Durability,
     /// Free-space query for the snapshot volume. A field (rather than a direct
     /// call) so tests can force a full volume without a real one.
     free_bytes_fn: fn(&Path) -> u64,
@@ -199,6 +202,7 @@ impl SnapshotStore {
             manifest_path: root.join(MANIFEST_DIR).join(MANIFEST_FILE),
             filter: Filter::none(),
             engine_params: crate::sync::engine::EngineParams::default(),
+            durability: crate::sync::Durability::default(),
             free_bytes_fn: crate::tune::free_bytes,
         }
     }
@@ -225,6 +229,12 @@ impl SnapshotStore {
     /// Alias for [`SnapshotStore::with_params`].
     pub fn with_engine_params(self, params: crate::sync::engine::EngineParams) -> Self {
         self.with_params(params)
+    }
+
+    /// Choose when the snapshot copy forces data to the device.
+    pub fn with_durability(mut self, durability: crate::sync::Durability) -> Self {
+        self.durability = durability;
+        self
     }
 
     /// Where the index of snapshot `dir_name` lives.
@@ -438,6 +448,7 @@ impl SnapshotStore {
 
         let engine = SyncEngine {
             base_root: base_dir,
+            durability: self.durability,
             ..SyncEngine::default()
         }
         .with_params(self.engine_params);

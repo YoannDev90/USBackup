@@ -266,6 +266,7 @@ pub async fn run_wizard(
             snapshot_retention,
             post_backup_script: post_backup_script.clone(),
             unmount_after,
+            durability: crate::sync::Durability::default(),
         });
     }
 

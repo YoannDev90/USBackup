@@ -1,21 +1,17 @@
-//! Batched durability: defer every fsync to a single end-of-run pass
-//! (design §9bis.1).
+//! Durability policy: when, and how, written data is forced to the device.
 //!
-//! ## Why this is the single biggest speedup on USB
+//! ## Why the flush is deferred
 //!
 //! An fsync on a USB key costs ~1–20 ms, and 100 ms+ on cheap media (the FTL
 //! has to flush its own cache). Doing one per file turns a 100k-file backup
-//! into `100k × 5 ms = 500 s` spent purely on fsync. That is the number-one
-//! killer of naive backup tools.
+//! into `100k × 5 ms = 500 s` spent purely on fsync. So the copies run with
+//! buffered I/O and the data lives in the kernel page cache until the very
+//! end, when one flush pass makes it durable. Do not report "backup complete,
+//! safe to unplug" before that pass finishes.
 //!
-//! The fix: write every file with buffered I/O and **zero** fsync per file —
-//! the data lives in the kernel page cache. Only at the very end, after the
-//! last byte is written, run **one** batched flush pass. Do not report
-//! "backup complete, safe to unplug" until that pass finishes.
-//!
-//! `BatchedFinal` is ~100–1000× faster than `PerFile` with a single real risk
-//! window: yanking the key *during* the transfer, not after. This is what
-//! serious tools (rsync, restic) do — never fsync per file.
+//! What a yanked key can still cost is the transfer window, not the backup:
+//! every file that finished copying is whole, because each one is renamed into
+//! place ([`crate::sync::copy`]).
 //!
 //! ## What gets flushed
 //!
@@ -26,168 +22,50 @@
 //!   (fsync on a dir fd flushes name→inode links, *not* file data, so both
 //!   are needed.)
 //!
-//! So the journal records both files and their parent directories, and the
-//! final pass syncs files first, then directories.
+//! [`Durability::Volume`] replaces those two passes with one `syncfs` on the
+//! destination volume, which covers both; see [`sync_volume`].
 //!
 //! ## Portability
 //!
 //! `File::sync_all` maps to `fsync` on Unix and `FlushFileBuffers` on Windows,
-//! so the batched pass is portable with no platform code. macOS's stricter
+//! so the per-file pass is portable with no platform code. macOS's stricter
 //! `fcntl(F_FULLFSYNC)` is a later refinement behind `cfg`; `sync_all` (plain
 //! fsync) is correct there, just less forceful about the drive cache.
+//!
+//! The engine, not this module, owns the ordering and the parallelism: it
+//! syncs every file before any directory, on its metadata pool.
 
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// When (and whether) to fsync.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Durability {
-    /// No fsync at all. Fastest. Risk: yanking the key mid-run loses data.
+    /// No fsync at all. Fastest. Risk: yanking the key mid-run loses the tail
+    /// of the transfer.
     None,
-    /// Collect every write and fsync once at the very end. The recommended
-    /// default — near `None`'s speed with `PerFile`'s end-state guarantee.
+    /// fsync each written file at the end of the run, in parallel, then each
+    /// touched directory. The recommended default: near `None`'s speed with a
+    /// whole-tree guarantee.
     #[default]
     BatchedFinal,
+    /// One `syncfs` on the destination volume instead of one fsync per file
+    /// (Linux only; other platforms fall back to `BatchedFinal`). Flushes the
+    /// whole filesystem the key is mounted as, which is what a destination
+    /// holding nothing but backups wants.
+    Volume,
     /// fsync each file as it is written. Slow. Only for fragile media.
     PerFile,
 }
 
-/// Outcome of a flush pass.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FlushReport {
-    /// Files whose data was synced.
-    pub files_synced: u64,
-    /// Directories whose entries were synced.
-    pub dirs_synced: u64,
-    /// Files that failed to sync (non-fatal; reported, not thrown).
-    pub errors: u64,
-}
-
-impl FlushReport {
-    pub fn is_partial_failure(&self) -> bool {
-        self.errors > 0
-    }
-}
-
-/// A journal of everything written during a run, flushed in one batch at the
-/// end under [`Durability::BatchedFinal`].
-///
-/// Under [`Durability::PerFile`] a recorded file is synced immediately and the
-/// journal still tracks directories for the final pass. Under
-/// [`Durability::None`] nothing is ever synced.
-#[derive(Debug, Default)]
-pub struct FlushJournal {
-    mode: Durability,
-    files: Vec<PathBuf>,
-    dirs: Vec<PathBuf>,
-    seen_files: HashSet<PathBuf>,
-    seen_dirs: HashSet<PathBuf>,
-}
-
-impl FlushJournal {
-    pub fn new(mode: Durability) -> Self {
-        Self {
-            mode,
-            ..Default::default()
-        }
-    }
-
-    pub fn mode(&self) -> Durability {
-        self.mode
-    }
-
-    /// Number of distinct files queued for the final flush.
-    pub fn pending_files(&self) -> usize {
-        self.files.len()
-    }
-
-    /// Number of distinct directories queued for the final flush.
-    pub fn pending_dirs(&self) -> usize {
-        self.dirs.len()
-    }
-
-    /// Record a file that was just written.
-    ///
-    /// Under `PerFile` the file's data is fsynced right now; otherwise it is
-    /// queued for the final pass. The parent directory is always queued so the
-    /// directory entry becomes durable too.
-    pub fn record_file(&mut self, path: &Path) -> io::Result<()> {
-        // Always remember the parent directory (entry durability).
-        if let Some(parent) = path.parent() {
-            self.record_dir(parent);
-        }
-
-        match self.mode {
-            Durability::None => Ok(()),
-            Durability::PerFile => {
-                sync_file_at(path)?;
-                if self.seen_files.insert(path.to_path_buf()) {
-                    self.files.push(path.to_path_buf());
-                }
-                Ok(())
-            }
-            Durability::BatchedFinal => {
-                if self.seen_files.insert(path.to_path_buf()) {
-                    self.files.push(path.to_path_buf());
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Queue a directory for entry flush. No-op under `None`.
-    pub fn record_dir(&mut self, dir: &Path) {
-        if self.mode == Durability::None {
-            return;
-        }
-        if self.seen_dirs.insert(dir.to_path_buf()) {
-            self.dirs.push(dir.to_path_buf());
-        }
-    }
-
-    /// Run the single batched flush pass: sync every queued file's data, then
-    /// every queued directory's entries.
-    ///
-    /// Returns a [`FlushReport`]. Individual failures are counted, never
-    /// thrown — one unreadable fd must not abort a finished backup.
-    pub fn flush(&mut self) -> FlushReport {
-        if self.mode == Durability::None {
-            return FlushReport::default();
-        }
-
-        let mut report = FlushReport::default();
-
-        // Data first: file contents must be durable before we make their
-        // directory entries durable.
-        for path in &self.files {
-            // PerFile already synced these at record time; skip re-opening.
-            if self.mode == Durability::PerFile {
-                report.files_synced += 1;
-                continue;
-            }
-            match sync_file_at(path) {
-                Ok(()) => report.files_synced += 1,
-                Err(_) => report.errors += 1,
-            }
-        }
-
-        // Then directory entries.
-        for dir in &self.dirs {
-            match sync_dir(dir) {
-                Ok(()) => report.dirs_synced += 1,
-                Err(_) => report.errors += 1,
-            }
-        }
-
-        // Journal is consumed; clear so a second flush is a no-op.
-        self.files.clear();
-        self.dirs.clear();
-        self.seen_files.clear();
-        self.seen_dirs.clear();
-
-        report
+impl Durability {
+    /// True for the value a rule gets when its config says nothing, so
+    /// serialisation can leave the field out.
+    pub fn is_default(&self) -> bool {
+        *self == Durability::BatchedFinal
     }
 }
 
@@ -222,6 +100,40 @@ pub fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Flush the whole filesystem `dir` lives on, data and directory entries
+/// alike, with a single syscall.
+///
+/// On Linux this is `syncfs(2)` on a descriptor for `dir`: one round trip with
+/// the device instead of one per file, at the price of flushing whatever else
+/// shares that filesystem. For a key that holds nothing but backups — the
+/// normal case — that price is zero.
+///
+/// Other platforms have no equivalent that is not process-global, so this is a
+/// no-op there and the engine maps [`Durability::Volume`] to
+/// [`Durability::BatchedFinal`].
+#[cfg(target_os = "linux")]
+pub fn sync_volume(dir: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn syncfs(fd: i32) -> i32;
+    }
+
+    let file = File::open(dir)?;
+    // SAFETY: the descriptor stays open for the call, and `syncfs` only reads it.
+    let rc = unsafe { syncfs(file.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn sync_volume(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Convenience: fsync a single file's data in place (used by `PerFile`).
 pub fn sync_file(file: &File) -> io::Result<()> {
     file.sync_all()
@@ -230,122 +142,66 @@ pub fn sync_file(file: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
     use std::fs;
     use tempfile::tempdir;
+
+    #[derive(Deserialize)]
+    struct Holder {
+        durability: Durability,
+    }
 
     #[test]
     fn default_mode_is_batched_final() {
         assert_eq!(Durability::default(), Durability::BatchedFinal);
+        assert!(Durability::BatchedFinal.is_default());
+        assert!(!Durability::None.is_default());
+        assert!(!Durability::Volume.is_default());
     }
 
     #[test]
-    fn none_records_nothing_and_flushes_nothing() {
-        let dir = tempdir().unwrap();
-        let f = dir.path().join("a.txt");
-        fs::write(&f, b"data").unwrap();
-
-        let mut j = FlushJournal::new(Durability::None);
-        j.record_file(&f).unwrap();
-        assert_eq!(j.pending_files(), 0);
-        assert_eq!(j.pending_dirs(), 0);
-
-        let report = j.flush();
-        assert_eq!(report.files_synced, 0);
-        assert_eq!(report.dirs_synced, 0);
-        assert!(!report.is_partial_failure());
-    }
-
-    #[test]
-    fn batched_final_queues_file_and_parent_dir() {
-        let dir = tempdir().unwrap();
-        let f = dir.path().join("a.txt");
-        fs::write(&f, b"data").unwrap();
-
-        let mut j = FlushJournal::new(Durability::BatchedFinal);
-        j.record_file(&f).unwrap();
-
-        // One file, one parent dir, not yet flushed.
-        assert_eq!(j.pending_files(), 1);
-        assert_eq!(j.pending_dirs(), 1);
-
-        let report = j.flush();
-        assert_eq!(report.files_synced, 1);
-        assert_eq!(report.dirs_synced, 1);
-        assert!(!report.is_partial_failure());
-    }
-
-    #[test]
-    fn batched_final_dedups_repeated_paths() {
-        let dir = tempdir().unwrap();
-        let f = dir.path().join("a.txt");
-        fs::write(&f, b"data").unwrap();
-
-        let mut j = FlushJournal::new(Durability::BatchedFinal);
-        for _ in 0..5 {
-            j.record_file(&f).unwrap();
+    fn modes_are_spelled_out_in_the_config() {
+        for (text, want) in [
+            ("none", Durability::None),
+            ("batched_final", Durability::BatchedFinal),
+            ("volume", Durability::Volume),
+            ("per_file", Durability::PerFile),
+        ] {
+            let got: Holder = toml::from_str(&format!("durability = \"{text}\"")).unwrap();
+            assert_eq!(got.durability, want, "{text}");
         }
-        assert_eq!(j.pending_files(), 1);
-        assert_eq!(j.pending_dirs(), 1);
     }
 
     #[test]
-    fn flush_clears_journal() {
+    fn an_unknown_mode_is_a_config_error() {
+        assert!(toml::from_str::<Holder>("durability = \"sometimes\"").is_err());
+    }
+
+    #[test]
+    fn sync_file_at_works_on_a_written_file() {
         let dir = tempdir().unwrap();
         let f = dir.path().join("a.txt");
         fs::write(&f, b"data").unwrap();
-
-        let mut j = FlushJournal::new(Durability::BatchedFinal);
-        j.record_file(&f).unwrap();
-        j.flush();
-        // Second flush is a no-op.
-        let report = j.flush();
-        assert_eq!(report.files_synced, 0);
+        sync_file_at(&f).unwrap();
     }
 
     #[test]
-    fn per_file_syncs_immediately_and_counts() {
+    fn sync_file_at_reports_a_missing_file() {
         let dir = tempdir().unwrap();
-        let f = dir.path().join("a.txt");
-        fs::write(&f, b"data").unwrap();
-
-        let mut j = FlushJournal::new(Durability::PerFile);
-        j.record_file(&f).unwrap();
-        // Still tracked so the final pass reports it, but data already synced.
-        assert_eq!(j.pending_files(), 1);
-
-        let report = j.flush();
-        assert_eq!(report.files_synced, 1);
-        assert_eq!(report.dirs_synced, 1);
-        assert!(!report.is_partial_failure());
+        assert!(sync_file_at(&dir.path().join("ghost")).is_err());
     }
 
     #[test]
-    fn missing_file_counts_error_not_panic() {
+    fn sync_dir_works() {
         let dir = tempdir().unwrap();
-        let ghost = dir.path().join("ghost.txt"); // never written
-
-        let mut j = FlushJournal::new(Durability::BatchedFinal);
-        j.record_file(&ghost).unwrap();
-
-        let report = j.flush();
-        assert_eq!(report.files_synced, 0);
-        assert!(report.is_partial_failure());
+        fs::write(dir.path().join("a.txt"), b"data").unwrap();
+        sync_dir(dir.path()).unwrap();
     }
 
     #[test]
-    fn many_files_all_flushed() {
+    fn sync_volume_works_on_a_directory() {
         let dir = tempdir().unwrap();
-        let mut j = FlushJournal::new(Durability::BatchedFinal);
-        for i in 0..50 {
-            let f = dir.path().join(format!("f{i}.txt"));
-            fs::write(&f, b"x").unwrap();
-            j.record_file(&f).unwrap();
-        }
-        assert_eq!(j.pending_files(), 50);
-
-        let report = j.flush();
-        assert_eq!(report.files_synced, 50);
-        assert_eq!(report.dirs_synced, 1); // all share the temp parent
-        assert!(!report.is_partial_failure());
+        fs::write(dir.path().join("a.txt"), b"data").unwrap();
+        sync_volume(dir.path()).unwrap();
     }
 }

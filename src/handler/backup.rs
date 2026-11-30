@@ -662,7 +662,9 @@ pub(crate) fn run_engine_sync(
         // The filter must reach the store: without it an incremental backup
         // would ignore --exclude/.gitignore, while rsync's --link-dest path
         // honours them. This keeps the two paths' exclusions in parity.
-        let mut store = SnapshotStore::new(dest).with_filter(filter);
+        let mut store = SnapshotStore::new(dest)
+            .with_filter(filter)
+            .with_durability(rule.durability);
         if let Some(t) = tuning {
             store = store.with_params(t.into());
         }
@@ -702,6 +704,7 @@ pub(crate) fn run_engine_sync(
             })),
             ..SyncEngine::default()
         };
+        engine = engine.with_durability(rule.durability);
         if let Some(t) = tuning {
             engine = engine.with_params(t.into());
         }
@@ -962,6 +965,7 @@ mod tests {
                 snapshot_retention: None,
                 post_backup_script: Some(format!("echo x >> {}", counter.display())),
                 unmount_after: false,
+                durability: crate::sync::Durability::default(),
             }],
         };
         super::inner_trigger_backup(&mut conf, Some(usb.clone()), false).await;
@@ -1062,6 +1066,7 @@ mod engine_e2e {
             snapshot_retention: None,
             post_backup_script: None,
             unmount_after: false,
+            durability: crate::sync::Durability::default(),
         };
         (rule, dst)
     }
@@ -1082,6 +1087,7 @@ mod engine_e2e {
             snapshot_retention: None,
             post_backup_script: None,
             unmount_after: false,
+            durability: crate::sync::Durability::default(),
         };
 
         let (summary, errors) =
@@ -1111,6 +1117,7 @@ mod engine_e2e {
             snapshot_retention: None,
             post_backup_script: None,
             unmount_after: false,
+            durability: crate::sync::Durability::default(),
         };
 
         let (summary, _) =
@@ -1196,6 +1203,7 @@ mod engine_e2e {
             snapshot_retention: None,
             post_backup_script: None,
             unmount_after: false,
+            durability: crate::sync::Durability::default(),
         };
 
         let (summary, errors) = run_engine_sync(&rule, &dst, ProgressBar::hidden(), None, false)

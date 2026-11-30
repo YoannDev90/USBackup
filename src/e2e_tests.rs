@@ -34,6 +34,7 @@ fn rule(
         snapshot_retention: None,
         post_backup_script: None,
         unmount_after: false,
+        durability: crate::sync::Durability::default(),
     }
 }
 

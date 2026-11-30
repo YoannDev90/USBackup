@@ -356,6 +356,7 @@ mod tests {
                 snapshot_retention: None,
                 post_backup_script: Some("notify-send done".into()),
                 unmount_after: true,
+                durability: crate::sync::Durability::default(),
             }],
         }
     }

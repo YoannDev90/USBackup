@@ -39,7 +39,7 @@ pub mod tree;
 pub use compare::{compare, Action, PlanItem};
 pub use copy::{copy_file_atomic, is_temp_file};
 pub use digest::{file_digest, hash_file, FileDigest};
-pub use durability::{Durability, FlushJournal};
+pub use durability::{sync_dir, sync_file_at, sync_volume, Durability};
 pub use engine::{EngineParams, SyncEngine, WorkClass};
 pub use error::{Result, SyncError};
 pub use link::{link_or_copy, LinkOutcome};

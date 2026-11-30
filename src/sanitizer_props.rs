@@ -35,6 +35,7 @@ fn config_with(name: &str, source: &str, excludes: Vec<String>) -> DeviceConfig 
             snapshot_retention: None,
             post_backup_script: Some("echo done".into()),
             unmount_after: false,
+            durability: crate::sync::Durability::default(),
         }],
     }
 }

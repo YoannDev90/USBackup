@@ -44,7 +44,9 @@
 
 use crate::sync::compare::{compare, Action, PlanItem};
 use crate::sync::copy::copy_file_atomic;
-use crate::sync::durability::{sync_dir, sync_file_at};
+#[cfg(target_os = "linux")]
+use crate::sync::durability::sync_volume;
+use crate::sync::durability::{sync_dir, sync_file_at, Durability};
 use crate::sync::error::{Result, SyncError};
 use crate::sync::filter::Filter;
 use crate::sync::link::{link_or_copy, LinkOutcome};
@@ -133,6 +135,9 @@ pub struct SyncEngine {
     pub buffer_size: usize,
     /// Size at/above which a `Copy` becomes `Bulk` (default 1 MiB).
     pub bulk_threshold: u64,
+    /// When the written data is forced to the device (default
+    /// [`Durability::BatchedFinal`]).
+    pub durability: Durability,
     /// Optional progress callback, invoked as files complete.
     pub progress: Option<ProgressCallback>,
     /// Base snapshot root: where [`Action::LinkOrCopy`] items are hard-linked
@@ -158,6 +163,7 @@ impl Default for SyncEngine {
             bulk_concurrency: DEFAULT_BULK_CONCURRENCY,
             buffer_size: DEFAULT_BUFFER_SIZE,
             bulk_threshold: DEFAULT_BULK_THRESHOLD,
+            durability: Durability::default(),
             progress: None,
             base_root: None,
             exclude: Filter::none(),
@@ -177,6 +183,7 @@ impl std::fmt::Debug for SyncEngine {
             .field("bulk_concurrency", &self.bulk_concurrency)
             .field("buffer_size", &self.buffer_size)
             .field("bulk_threshold", &self.bulk_threshold)
+            .field("durability", &self.durability)
             .field("progress", &self.progress.is_some())
             .field("base_root", &self.base_root)
             .field("protect", &self.protect)
@@ -194,6 +201,12 @@ impl SyncEngine {
         self.bulk_threshold = params.bulk_threshold;
         self
     }
+    /// Choose when written data is forced to the device.
+    pub fn with_durability(mut self, durability: Durability) -> Self {
+        self.durability = durability;
+        self
+    }
+
     /// Alias for [`SyncEngine::with_params`].
     pub fn with_engine_params(self, params: EngineParams) -> Self {
         self.with_params(params)
@@ -373,24 +386,41 @@ impl SyncEngine {
             return Err(SyncError::Cancelled);
         }
 
-        // --- Phase D: batched durability ------------------------------------
-        // One fsync per written file plus each touched directory, after the
-        // copy instead of inside it: a per-file fsync on USB serializes the
-        // copy pool and dominates small-file runs.
-        //
-        // The pass itself runs on the metadata pool: each fsync is a device
-        // round trip, and issuing them one after the other made the flush cost
-        // more than the copies (13.3 s -> 4.2 s for 10k small files).
+        // --- Phase D: durability ---------------------------------------------
+        // Nothing is fsynced while copying: one flush pass at the end instead,
+        // so a slow key does not serialize the copy pools. Both passes run on
+        // the metadata pool, because each fsync is a device round trip and
+        // issuing them one after the other cost more than the copies
+        // (13.3 s -> 4.2 s for 10k small files).
+        match self.durability {
+            Durability::None => {}
+            Durability::BatchedFinal => self.flush_tree(&meta_pool, plan, dst_root),
+            // Data was already synced per file; only the entries are left.
+            Durability::PerFile => self.flush_dirs(&meta_pool, plan, dst_root),
+            Durability::Volume => self.flush_volume(&meta_pool, plan, dst_root),
+        }
+
+        Ok(state.into_stats(started.elapsed()))
+    }
+
+    /// Batched final pass: every written file's data, then every touched
+    /// directory's entries. Data must be durable before the names point at it.
+    fn flush_tree(&self, pool: &rayon::ThreadPool, plan: &[PlanItem], dst_root: &Path) {
         let written: Vec<&PlanItem> = plan
             .iter()
             .filter(|item| item.action == Action::Copy)
             .collect();
-        meta_pool.install(|| {
+        pool.install(|| {
             written.into_par_iter().for_each(|item| {
                 let _ = sync_file_at(&dst_root.join(&item.rel_path));
             });
         });
+        self.flush_dirs(pool, plan, dst_root);
+    }
 
+    /// fsync the parent directory of everything the plan touched, so the new
+    /// names survive a yank.
+    fn flush_dirs(&self, pool: &rayon::ThreadPool, plan: &[PlanItem], dst_root: &Path) {
         let mut dirs: HashSet<PathBuf> = HashSet::new();
         for item in plan {
             if matches!(item.action, Action::Remove | Action::Skip) {
@@ -402,13 +432,23 @@ impl SyncEngine {
             }
         }
         let dirs: Vec<PathBuf> = dirs.into_iter().collect();
-        meta_pool.install(|| {
+        pool.install(|| {
             dirs.into_par_iter().for_each(|dir| {
                 let _ = sync_dir(&dir);
             });
         });
+    }
 
-        Ok(state.into_stats(started.elapsed()))
+    /// One `syncfs` for the whole destination volume: one syscall, no workers.
+    #[cfg(target_os = "linux")]
+    fn flush_volume(&self, _pool: &rayon::ThreadPool, _plan: &[PlanItem], dst_root: &Path) {
+        let _ = sync_volume(dst_root);
+    }
+
+    /// Platforms without `syncfs` fall back to the per-file pass.
+    #[cfg(not(target_os = "linux"))]
+    fn flush_volume(&self, pool: &rayon::ThreadPool, plan: &[PlanItem], dst_root: &Path) {
+        self.flush_tree(pool, plan, dst_root);
     }
 
     /// Classify a plan item: only a `Copy` at/above the threshold is `Bulk`.
@@ -514,6 +554,9 @@ impl SyncEngine {
                 state.files_copied.fetch_add(1, Ordering::Relaxed);
                 state.bytes_copied.fetch_add(n, Ordering::Relaxed);
                 state.bytes_done.fetch_add(n, Ordering::Relaxed);
+                if self.durability == Durability::PerFile {
+                    let _ = sync_file_at(dst);
+                }
             }
             Err(_) => {
                 state.errors.fetch_add(1, Ordering::Relaxed);
@@ -731,6 +774,38 @@ mod tests {
                 Path::new("docs/a.txt")
             );
         }
+    }
+
+    #[test]
+    fn every_durability_mode_produces_the_same_tree() {
+        // The mode only changes when data reaches the device, never what lands
+        // on it: each mode must give an identical copy, with no error.
+        for mode in [
+            Durability::None,
+            Durability::BatchedFinal,
+            Durability::Volume,
+            Durability::PerFile,
+        ] {
+            let dir = tempdir().unwrap();
+            let src = dir.path().join("src");
+            let dst = dir.path().join("dst");
+            seed_source(&src).unwrap();
+
+            let stats = SyncEngine::default()
+                .with_durability(mode)
+                .run(&src, &dst, false)
+                .unwrap();
+
+            assert_eq!(stats.errors, 0, "{mode:?} reported errors");
+            assert_eq!(stats.files_copied, 4, "{mode:?}");
+            assert_eq!(fs::read(dst.join("docs/a.txt")).unwrap(), b"alpha content");
+            assert_eq!(fs::read(dst.join("root.txt")).unwrap(), b"top level");
+        }
+    }
+
+    #[test]
+    fn default_engine_flushes_at_the_end() {
+        assert_eq!(SyncEngine::default().durability, Durability::BatchedFinal);
     }
 
     #[test]
