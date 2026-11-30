@@ -19,13 +19,21 @@ pub struct Progress {
 }
 
 impl Progress {
-    /// Completion in the range `0..=100`, guarding against division by zero.
+    /// Completion in the range `0..=100`. Falls back to the file ratio when
+    /// no bytes are planned (symlink- or removal-only runs), and reports 100
+    /// when there is nothing to do at all.
     pub fn percent(&self) -> u64 {
-        self.bytes_done
+        let percent = self
+            .bytes_done
             .saturating_mul(100)
             .checked_div(self.bytes_total)
-            .unwrap_or(100)
-            .min(100)
+            .or_else(|| {
+                self.files_done
+                    .saturating_mul(100)
+                    .checked_div(self.files_total)
+            })
+            .unwrap_or(100);
+        percent.min(100)
     }
 }
 
@@ -74,6 +82,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.percent(), 25);
+    }
+
+    #[test]
+    fn percent_falls_back_to_files_without_bytes() {
+        let p = Progress {
+            files_done: 2,
+            files_total: 4,
+            ..Default::default()
+        };
+        assert_eq!(p.percent(), 50);
     }
 
     #[test]

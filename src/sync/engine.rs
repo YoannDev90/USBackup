@@ -609,6 +609,8 @@ struct RunState {
     symlinks_preserved: AtomicU64,
     symlinks_failed: AtomicU64,
     errors: AtomicU64,
+    /// Fixed at plan time: `Skip` items never advance during the run.
+    files_skipped: u64,
 }
 
 impl RunState {
@@ -624,6 +626,7 @@ impl RunState {
             .filter(|i| i.action == Action::Copy)
             .map(|i| i.meta.len)
             .sum();
+        let files_skipped = plan.iter().filter(|i| i.action == Action::Skip).count() as u64;
         RunState {
             files_total: AtomicU64::new(files_total),
             bytes_total: AtomicU64::new(bytes_total),
@@ -637,6 +640,7 @@ impl RunState {
             symlinks_preserved: AtomicU64::new(0),
             symlinks_failed: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            files_skipped,
         }
     }
 
@@ -654,7 +658,7 @@ impl RunState {
         Stats {
             files_copied: self.files_copied.load(Ordering::Relaxed),
             files_linked: self.files_linked.load(Ordering::Relaxed),
-            files_skipped: 0, // populated by callers that track skips, if needed
+            files_skipped: self.files_skipped,
             files_removed: self.files_removed.load(Ordering::Relaxed),
             dirs_created: self.dirs_created.load(Ordering::Relaxed),
             bytes_copied: self.bytes_copied.load(Ordering::Relaxed),
@@ -823,6 +827,23 @@ mod tests {
         assert_eq!(last.files_done, last.files_total);
         assert_eq!(last.bytes_done, last.bytes_total);
         assert_eq!(last.percent(), 100);
+    }
+
+    #[test]
+    fn unchanged_run_reports_skipped_files() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        seed_source(&src).unwrap();
+
+        let engine = SyncEngine::default();
+        engine.run(&src, &dst, false).unwrap();
+        let stats = engine.run(&src, &dst, false).unwrap();
+
+        assert_eq!(stats.files_copied, 0);
+        // 4 files + 2 directories, plus the seeded symlink on unix.
+        let expected = if cfg!(unix) { 7 } else { 6 };
+        assert_eq!(stats.files_skipped, expected);
     }
 
     #[test]
