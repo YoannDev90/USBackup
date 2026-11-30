@@ -122,6 +122,42 @@ pub async fn mount_partition(part: &str) -> bool {
     }
 }
 
+/// Decode the octal escapes `/proc/self/mounts` uses for space, tab, newline
+/// and backslash (`\040`, `\011`, `\012`, `\134`). Without this, unmount fails
+/// for volume labels containing a space.
+fn unescape_mount_path(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut digits = String::new();
+        while digits.len() < 3 {
+            match chars.peek() {
+                Some(d) if d.is_digit(8) => {
+                    digits.push(*d);
+                    chars.next();
+                }
+                _ => break,
+            }
+        }
+        if digits.len() == 3 {
+            if let Some(decoded) = u32::from_str_radix(&digits, 8)
+                .ok()
+                .and_then(char::from_u32)
+            {
+                out.push(decoded);
+                continue;
+            }
+        }
+        out.push('\\');
+        out.push_str(&digits);
+    }
+    out
+}
+
 /// Resolve the block device node backing a mount point by parsing /proc/self/mounts.
 /// `udisksctl unmount -b` expects a device node (e.g. /dev/sdb1), not a mount point.
 pub fn find_devnode_for_mount(mount_point: &Path) -> Option<String> {
@@ -130,7 +166,7 @@ pub fn find_devnode_for_mount(mount_point: &Path) -> Option<String> {
     for line in mounts.lines() {
         let mut parts = line.split_whitespace();
         let devnode = parts.next()?;
-        let mount = parts.next()?;
+        let mount = unescape_mount_path(parts.next()?);
         if mount == target {
             return Some(devnode.to_string());
         }
@@ -190,4 +226,25 @@ pub fn is_removable_mount(mount_point: &str) -> bool {
 /// Device node for a disk name as reported by sysinfo (sdb1 -> /dev/sdb1).
 pub fn to_devnode(name: &str) -> String {
     format!("/dev/{}", name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unescape_mount_path;
+
+    #[test]
+    fn decodes_kernel_octal_escapes() {
+        assert_eq!(
+            unescape_mount_path(r"/run/media/u/MY\040KEY"),
+            "/run/media/u/MY KEY"
+        );
+        assert_eq!(unescape_mount_path(r"/a\011b\012c\134d"), "/a\tb\nc\\d");
+    }
+
+    #[test]
+    fn leaves_other_paths_untouched() {
+        assert_eq!(unescape_mount_path("/run/media/u/Clé"), "/run/media/u/Clé");
+        assert_eq!(unescape_mount_path(r"/a\q"), r"/a\q");
+        assert_eq!(unescape_mount_path("/a\\"), "/a\\");
+    }
 }
