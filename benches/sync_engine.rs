@@ -29,7 +29,7 @@ use std::path::Path;
 use std::time::Duration;
 use sync::scan;
 use sync::snapshot::{RetentionPolicy, SnapshotStore};
-use sync::SyncEngine;
+use sync::{Durability, SyncEngine};
 use tempfile::TempDir;
 
 /// Seed `count` small files spread over 50 subdirectories (metadata-bound).
@@ -177,6 +177,45 @@ fn bench_sync(c: &mut Criterion) {
     group.finish();
 }
 
+/// What the flush policy costs on a cold 10k-file copy, i.e. what a rule buys
+/// by setting `durability`. `PerFile` is left out: one fsync per file makes a
+/// single iteration take seconds, which is the point of the benchmark.
+fn bench_durability(c: &mut Criterion) {
+    if sweeps_only() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    seed_small(&src, 10_000);
+    let dst = dir.path().join("dst");
+
+    let mut group = c.benchmark_group("durability_10k");
+    bound(&mut group);
+    group.throughput(Throughput::Elements(10_000));
+    for mode in [
+        Durability::None,
+        Durability::BatchedFinal,
+        Durability::Volume,
+    ] {
+        let engine = SyncEngine::default().with_durability(mode);
+        group.bench_with_input(
+            BenchmarkId::from_parameter(format!("{mode:?}")),
+            &mode,
+            |b, _| {
+                b.iter_batched(
+                    || {
+                        let _ = fs::remove_dir_all(&dst);
+                        dst.clone()
+                    },
+                    |d| engine.run(&src, &d, false).unwrap(),
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
 /// Second-and-later snapshot of an unchanged tree: every file is a hard link,
 /// so this is the ×1000 path that makes frequent snapshots affordable.
 fn bench_snapshot(c: &mut Criterion) {
@@ -316,6 +355,7 @@ criterion_group!(
     bench_metadata_concurrency,
     bench_scan,
     bench_sync,
+    bench_durability,
     bench_snapshot
 );
 criterion_main!(benches);
