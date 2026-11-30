@@ -5,8 +5,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-11-30
+
 ### Removed
 
+- **The `latest` symlink** — the snapshot store is described by
+  `.usbackup/snapshots.json` now. The symlink was an internal pointer, not user
+  data: it broke on Windows and misled tools that followed it. `usbackup
+  restore` without `--snapshot` still picks the newest snapshot.
 - **Unreachable engine modules** — the chunker, Rabin-Karp delta, LZ4
   compressor, copy pipeline and sparse-file helpers were never wired into
   the engine (about 2,100 lines plus the `lz4_flex` dependency). Removed so
@@ -332,7 +338,8 @@ correctness, security hardening, headless operation, and a proper CLI.
 - Interactive device whitelisting wizard.
 - Post-backup actions (script / unmount).
 
-[Unreleased]: https://github.com/YoannDev90/USBackup/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/YoannDev90/USBackup/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/YoannDev90/USBackup/compare/v1.0.0...v2.0.0
 [0.1.0]: https://github.com/YoannDev90/USBackup/compare/v0.0.2...v0.1.0
 [0.0.2]: https://github.com/YoannDev90/USBackup/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/YoannDev90/USBackup/compare/v0.0.0...v0.0.1
