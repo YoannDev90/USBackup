@@ -28,6 +28,7 @@ Commands (default = daemon):
                             runs the interactive backup wizard
   list-devices              List approved / ask-each-time / ignored /
                             pending devices
+  --once                    Back up the keys plugged in right now, then exit
   --install-service         Install and enable the background service
   --help, -h                Show this help
   --version, -V             Show version
@@ -199,9 +200,13 @@ fn handle_new_device_noninteractive(vid: u16, pid: u16, product: &str, uuid: &st
     );
 }
 
-async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn run_daemon(once: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     check_dependencies()?;
     // Note: systemd service install is now an explicit --install-service flag.
+
+    if once {
+        return run_once().await;
+    }
 
     info!("USBackup service started. Waiting for devices...");
 
@@ -218,132 +223,7 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let vid = device.vendor_id();
                 let pid = device.product_id();
                 let product = device.product_string().unwrap_or("Unknown").to_string();
-                let device_key = format!("{:04x}:{:04x}", vid, pid);
-
-                info!("[+] Device detected: {} ({})", product, device_key);
-                debug!(
-                    "Hotplug details: vid=0x{:04x} pid=0x{:04x} product={:?}",
-                    vid, pid, product
-                );
-
-                // Reload the approved-UUID config
-                let config = load_config();
-                debug!(
-                    "Config: {} whitelist, {} ask-each-time, {} ignored",
-                    config.approved_uuids.len(),
-                    config.ask_each_time_uuids.len(),
-                    config.ignored_uuids.len()
-                );
-
-                // Find this device's UUID, correlating by VID/PID so we never
-                // pick up a different plugged-in key.
-                let mut device_uuid = None;
-                for i in 0..5 {
-                    if i > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                    }
-
-                    let parts = crate::device::find_usb_partitions();
-                    debug!(
-                        "UUID lookup attempt {}/5: {} USB partition(s) visible",
-                        i + 1,
-                        parts.len()
-                    );
-
-                    for part in parts {
-                        let ids_match = part.vendor_id == Some(vid) && part.product_id == Some(pid);
-                        debug!(
-                            "  candidate {} uuid={:?} vid={:04x?} pid={:04x?} vidpid_match={}",
-                            part.devnode, part.uuid, part.vendor_id, part.product_id, ids_match
-                        );
-                        if ids_match {
-                            if let Some(u) = part.uuid {
-                                device_uuid = Some(u);
-                                break;
-                            } else {
-                                debug!(
-                                    "  {} matches VID/PID but has no filesystem UUID yet",
-                                    part.devnode
-                                );
-                            }
-                        }
-                    }
-                    if device_uuid.is_some() {
-                        break;
-                    }
-                }
-
-                if let Some(uuid) = device_uuid {
-                    debug!("Resolved device UUID: {}", uuid);
-                    if config.ignored_uuids.contains(&uuid) {
-                        debug!("Device {} is set to IgnoreForever; skipping.", uuid);
-                        continue;
-                    }
-                    if config.approved_uuids.contains(&uuid) {
-                        debug!("Device {} is whitelisted; starting backup task", uuid);
-                        // Whitelist: run the backup automatically
-                        tokio::spawn(async move {
-                            // Wait for the key to mount so its local config can be read
-                            if let Some(dev_conf) =
-                                crate::handler::trigger_backup_by_uuid(vid, pid, &uuid).await
-                            {
-                                info!("Backup finished for {}", dev_conf.name);
-                            }
-                        });
-                    } else if config.ask_each_time_uuids.contains(&uuid) {
-                        // AskEachTime: prompt on every plug-in (TTY only)
-                        if std::io::stdin().is_terminal() {
-                            let product_clone = product.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let _guard =
-                                    tokio::runtime::Handle::current().block_on(tui_lock::lock());
-                                let run_now = dialoguer::Confirm::new()
-                                    .with_prompt(format!(
-                                        "Device '{}' ({}) is set to AskEachTime. Run a backup now?",
-                                        product_clone, uuid
-                                    ))
-                                    .default(true)
-                                    .interact()
-                                    .unwrap_or(false);
-                                if run_now {
-                                    tokio::spawn(async move {
-                                        if let Some(dev_conf) =
-                                            crate::handler::trigger_backup_by_uuid(vid, pid, &uuid)
-                                                .await
-                                        {
-                                            info!("Backup finished for {}", dev_conf.name);
-                                        }
-                                    });
-                                }
-                            });
-                        } else {
-                            warn!(
-                                "Device {} is AskEachTime but no TTY is available; skipping backup.",
-                                uuid
-                            );
-                            notifications::send_notification(
-                                "USBackup",
-                                &format!(
-                                    "'{}' is AskEachTime; open a terminal to approve a backup.",
-                                    product
-                                ),
-                            );
-                        }
-                    } else if std::io::stdin().is_terminal() {
-                        // New device with a TTY: interactive Select menu
-                        let product_clone = product.clone();
-                        let uuid_clone = uuid.clone();
-                        tokio::spawn(async move {
-                            handle_new_device_interactive(vid, pid, &product_clone, &uuid_clone)
-                                .await;
-                        });
-                    } else {
-                        // New device without a TTY: record as pending + notify
-                        handle_new_device_noninteractive(vid, pid, &product, &uuid);
-                    }
-                } else {
-                    warn!("Unable to extract UUID for device {}.", product);
-                }
+                handle_connected(vid, pid, product, false).await;
             }
             HotplugEvent::Disconnected(_) => {
                 info!("[-] Device disconnected");
@@ -352,6 +232,175 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     Ok(())
+}
+
+/// `--once`: process the keys already plugged in, then exit. Useful for a
+/// systemd timer or cron, and for testing without a hotplug event.
+async fn run_once() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use nusb::MaybeFuture;
+    let devices = nusb::list_devices()
+        .wait()
+        .map_err(|e| format!("Failed to list USB devices: {}", e))?;
+
+    let mut seen = std::collections::HashSet::new();
+    for device in devices {
+        let (vid, pid) = (device.vendor_id(), device.product_id());
+        if !seen.insert((vid, pid)) {
+            continue;
+        }
+        let product = device.product_string().unwrap_or("Unknown").to_string();
+        handle_connected(vid, pid, product, true).await;
+    }
+    Ok(())
+}
+
+/// Handle one connected device. `wait` runs the backup inline (`--once`)
+/// instead of spawning it, so the process does not exit mid-backup.
+async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool) {
+    {
+        let device_key = format!("{:04x}:{:04x}", vid, pid);
+
+        info!("[+] Device detected: {} ({})", product, device_key);
+        debug!(
+            "Hotplug details: vid=0x{:04x} pid=0x{:04x} product={:?}",
+            vid, pid, product
+        );
+
+        // Reload the approved-UUID config
+        let config = load_config();
+        debug!(
+            "Config: {} whitelist, {} ask-each-time, {} ignored",
+            config.approved_uuids.len(),
+            config.ask_each_time_uuids.len(),
+            config.ignored_uuids.len()
+        );
+
+        // Find this device's UUID, correlating by VID/PID so we never
+        // pick up a different plugged-in key.
+        let mut device_uuid = None;
+        for i in 0..5 {
+            if i > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            }
+
+            let parts = crate::device::find_usb_partitions();
+            debug!(
+                "UUID lookup attempt {}/5: {} USB partition(s) visible",
+                i + 1,
+                parts.len()
+            );
+
+            for part in parts {
+                let ids_match = part.vendor_id == Some(vid) && part.product_id == Some(pid);
+                debug!(
+                    "  candidate {} uuid={:?} vid={:04x?} pid={:04x?} vidpid_match={}",
+                    part.devnode, part.uuid, part.vendor_id, part.product_id, ids_match
+                );
+                if ids_match {
+                    if let Some(u) = part.uuid {
+                        device_uuid = Some(u);
+                        break;
+                    } else {
+                        debug!(
+                            "  {} matches VID/PID but has no filesystem UUID yet",
+                            part.devnode
+                        );
+                    }
+                }
+            }
+            if device_uuid.is_some() {
+                break;
+            }
+        }
+
+        if let Some(uuid) = device_uuid {
+            debug!("Resolved device UUID: {}", uuid);
+            if config.ignored_uuids.contains(&uuid) {
+                debug!("Device {} is set to IgnoreForever; skipping.", uuid);
+                return;
+            }
+            if config.approved_uuids.contains(&uuid) {
+                debug!("Device {} is whitelisted; starting backup task", uuid);
+                // Whitelist: run the backup automatically
+                if wait {
+                    if let Some(dev_conf) =
+                        crate::handler::trigger_backup_by_uuid(vid, pid, &uuid).await
+                    {
+                        info!("Backup finished for {}", dev_conf.name);
+                    }
+                } else {
+                    tokio::spawn(async move {
+                        // Wait for the key to mount so its local config can be read
+                        if let Some(dev_conf) =
+                            crate::handler::trigger_backup_by_uuid(vid, pid, &uuid).await
+                        {
+                            info!("Backup finished for {}", dev_conf.name);
+                        }
+                    });
+                }
+            } else if wait {
+                // An explicit one-shot run is itself the confirmation.
+                if let Some(dev_conf) =
+                    crate::handler::trigger_backup_by_uuid(vid, pid, &uuid).await
+                {
+                    info!("Backup finished for {}", dev_conf.name);
+                }
+            } else if config.ask_each_time_uuids.contains(&uuid) {
+                // AskEachTime: prompt on every plug-in (TTY only)
+                if std::io::stdin().is_terminal() {
+                    let product_clone = product.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _guard = tokio::runtime::Handle::current().block_on(tui_lock::lock());
+                        let run_now = dialoguer::Confirm::new()
+                            .with_prompt(format!(
+                                "Device '{}' ({}) is set to AskEachTime. Run a backup now?",
+                                product_clone, uuid
+                            ))
+                            .default(true)
+                            .interact()
+                            .unwrap_or(false);
+                        if run_now {
+                            tokio::spawn(async move {
+                                if let Some(dev_conf) =
+                                    crate::handler::trigger_backup_by_uuid(vid, pid, &uuid).await
+                                {
+                                    info!("Backup finished for {}", dev_conf.name);
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    warn!(
+                        "Device {} is AskEachTime but no TTY is available; skipping backup.",
+                        uuid
+                    );
+                    notifications::send_notification(
+                        "USBackup",
+                        &format!(
+                            "'{}' is AskEachTime; open a terminal to approve a backup.",
+                            product
+                        ),
+                    );
+                }
+            } else if std::io::stdin().is_terminal() {
+                // New device with a TTY: interactive Select menu
+                if wait {
+                    handle_new_device_interactive(vid, pid, &product, &uuid).await;
+                } else {
+                    let product_clone = product.clone();
+                    let uuid_clone = uuid.clone();
+                    tokio::spawn(async move {
+                        handle_new_device_interactive(vid, pid, &product_clone, &uuid_clone).await;
+                    });
+                }
+            } else {
+                // New device without a TTY: record as pending + notify
+                handle_new_device_noninteractive(vid, pid, &product, &uuid);
+            }
+        } else {
+            warn!("Unable to extract UUID for device {}.", product);
+        }
+    }
 }
 
 #[tokio::main]
@@ -413,12 +462,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         // Service backends launch the agent with this explicit token
         // (usbackup.xml, usbackup.plist); bare invocation does the same.
-        Some("daemon") => run_daemon().await,
+        Some("daemon") => run_daemon(false).await,
+        Some("--once") => run_daemon(true).await,
         Some(other) => {
             eprintln!("Unknown argument: {}\n", other);
             eprintln!("{}", USAGE);
             std::process::exit(2);
         }
-        None => run_daemon().await,
+        None => run_daemon(false).await,
     }
 }
