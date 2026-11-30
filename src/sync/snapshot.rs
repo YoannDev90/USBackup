@@ -137,6 +137,9 @@ pub struct SnapshotStore {
     filter: Filter,
     /// Tunable engine knobs applied to the snapshot copy.
     engine_params: crate::sync::engine::EngineParams,
+    /// Free-space query for the snapshot volume. A field (rather than a direct
+    /// call) so tests can force a full volume without a real one.
+    free_bytes_fn: fn(&Path) -> u64,
 }
 
 impl SnapshotStore {
@@ -149,6 +152,7 @@ impl SnapshotStore {
             manifest_path: root.join(MANIFEST_DIR).join(MANIFEST_FILE),
             filter: Filter::none(),
             engine_params: crate::sync::engine::EngineParams::default(),
+            free_bytes_fn: crate::tune::free_bytes,
         }
     }
 
@@ -165,6 +169,12 @@ impl SnapshotStore {
         self.engine_params = params;
         self
     }
+    /// Override the free-space query (tests only).
+    pub fn with_free_bytes(mut self, f: fn(&Path) -> u64) -> Self {
+        self.free_bytes_fn = f;
+        self
+    }
+
     /// Alias for [`SnapshotStore::with_params`].
     pub fn with_engine_params(self, params: crate::sync::engine::EngineParams) -> Self {
         self.with_params(params)
@@ -264,6 +274,22 @@ impl SnapshotStore {
         fs::create_dir_all(&new_dir).map_err(|e| SyncError::io(&new_dir, e))?;
 
         let plan = build_snapshot_plan(&src_index, &base_index);
+
+        if let crate::sync::SpaceVerdict::Short { needed, free } = crate::sync::preflight::verdict(
+            crate::sync::compare::bytes_to_copy(&plan),
+            (self.free_bytes_fn)(&self.backups_dir),
+        ) {
+            // Nothing was copied yet, but the empty directory was created: do
+            // not leave it behind, or it would look like a snapshot.
+            if let Err(e) = fs::remove_dir_all(&new_dir) {
+                warn!("Failed to remove empty snapshot {:?}: {}", new_dir, e);
+            }
+            return Err(SyncError::NoSpace {
+                path: self.backups_dir.clone(),
+                needed,
+                free,
+            });
+        }
 
         let engine = SyncEngine {
             base_root: base_dir,
@@ -394,6 +420,25 @@ pub fn build_snapshot_plan(src_index: &TreeIndex, base_index: &TreeIndex) -> Vec
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn snapshot_refuses_to_start_without_space_and_leaves_nothing_behind() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path()).with_free_bytes(|_| 1);
+
+        let err = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap_err();
+
+        assert!(matches!(err, SyncError::NoSpace { .. }), "got {:?}", err);
+        let leftovers = fs::read_dir(&store.backups_dir)
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "an empty snapshot directory was left behind");
+        assert!(store.load().unwrap().snapshots.is_empty());
+    }
 
     fn seed(root: &Path) -> io::Result<()> {
         fs::create_dir_all(root.join("docs"))?;

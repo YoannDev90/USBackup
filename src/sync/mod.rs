@@ -32,6 +32,7 @@ pub mod filter;
 pub mod link;
 pub mod meta;
 pub mod pipeline;
+pub mod preflight;
 pub mod progress;
 pub mod snapshot;
 pub mod sparse;
@@ -51,6 +52,7 @@ pub use error::{Result, SyncError};
 pub use link::{link_or_copy, LinkOutcome};
 pub use meta::{copy_metadata, set_mtime, PreservedMeta};
 pub use pipeline::copy_file_pipelined;
+pub use preflight::{check_plan, SpaceVerdict};
 pub use progress::{Progress, Stats};
 pub use snapshot::{
     RetentionPolicy, SnapshotEntry, SnapshotManifest, SnapshotReport, SnapshotStore,

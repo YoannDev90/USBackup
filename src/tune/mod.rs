@@ -104,7 +104,7 @@ pub fn probe(dest: &Path) -> Result<Tuning, TuneError> {
 }
 
 fn run_probe(dest: &Path, probe_root: &Path, started: Instant) -> Result<Tuning, TuneError> {
-    let free_bytes = free_bytes_for(dest);
+    let free_bytes = free_bytes(dest);
     if free_bytes < MIN_FREE_BYTES {
         return Ok(Tuning {
             free_bytes,
@@ -331,7 +331,11 @@ fn clamp_pow2(value: f64, min: u64, max: u64) -> u64 {
     best.clamp(min, max).max(min)
 }
 
-fn free_bytes_for(dest: &Path) -> u64 {
+/// Free bytes on the volume holding `dest`.
+///
+/// 0 means the volume could not be resolved (see
+/// [`crate::sync::preflight::verdict`], which treats that as "enough").
+pub fn free_bytes(dest: &Path) -> u64 {
     let disks = Disks::new_with_refreshed_list();
     let mut best_len = 0usize;
     let mut free = 0u64;

@@ -380,6 +380,25 @@ async fn inner_trigger_backup(
                             }
                         }
                     }
+                    Ok(Err(crate::sync::SyncError::NoSpace { path, needed, free })) => {
+                        error!(
+                            "Not enough space on {:?}: {} bytes needed, {} available",
+                            path, needed, free
+                        );
+                        notifications::notify_backup_error(
+                            &device_config.name,
+                            "Not enough free space on the key. Backup aborted.",
+                        );
+                        append_to_log(
+                            &device_config.name,
+                            &rule.source_path,
+                            &format!(
+                                "FAILED: not enough space ({} of {} bytes free)",
+                                free, needed
+                            ),
+                        );
+                        has_errors = true;
+                    }
                     Ok(Err(e)) => {
                         error!("Sync engine failed for {}: {}", rule.source_path, e);
                         notifications::notify_backup_error(
@@ -601,15 +620,26 @@ fn run_engine_sync(
         if let Some(t) = tuning {
             engine = engine.with_params(t.into());
         }
-        engine.run(src, dest, rule.delete_missing).map(|s| {
-            (
-                format!(
-                    "{} copied, {} removed, {} symlinks preserved ({} errors)",
-                    s.files_copied, s.files_removed, s.symlinks_preserved, s.errors
-                ),
-                s.errors,
-            )
-        })
+        // The plan knows exactly how many bytes will land on the key, so a
+        // destination that cannot hold them is refused before the first write.
+        let plan = engine.plan(src, dest, rule.delete_missing)?;
+        if let crate::sync::SpaceVerdict::Short { needed, free } =
+            crate::sync::preflight::check_plan(&plan, dest)
+        {
+            return Err(SyncError::NoSpace {
+                path: dest.to_path_buf(),
+                needed,
+                free,
+            });
+        }
+        let s = engine.execute(src, dest, &plan)?;
+        Ok((
+            format!(
+                "{} copied, {} removed, {} symlinks preserved ({} errors)",
+                s.files_copied, s.files_removed, s.symlinks_preserved, s.errors
+            ),
+            s.errors,
+        ))
     }
 }
 

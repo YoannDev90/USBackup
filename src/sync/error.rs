@@ -23,6 +23,14 @@ pub enum SyncError {
     #[error("cannot preserve symlink {path}: {reason}")]
     SymlinkUnsupported { path: PathBuf, reason: String },
 
+    /// The destination volume cannot take the planned bytes.
+    #[error("not enough space on {path}: {needed} bytes needed, {free} available")]
+    NoSpace {
+        path: PathBuf,
+        needed: u64,
+        free: u64,
+    },
+
     /// The run finished but `count` files failed. Never fatal by itself.
     #[error("{count} file(s) failed to sync")]
     PartialFailure { count: usize },
@@ -46,6 +54,7 @@ impl SyncError {
         match self {
             SyncError::Io { path, .. } => Some(path),
             SyncError::SymlinkUnsupported { path, .. } => Some(path),
+            SyncError::NoSpace { path, .. } => Some(path),
             _ => None,
         }
     }
