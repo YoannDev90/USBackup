@@ -44,6 +44,7 @@
 
 use crate::sync::compare::{compare, Action, PlanItem};
 use crate::sync::copy::copy_file_atomic;
+use crate::sync::durability::{sync_dir, sync_file_at};
 use crate::sync::error::{Result, SyncError};
 use crate::sync::filter::Filter;
 use crate::sync::link::{link_or_copy, LinkOutcome};
@@ -368,6 +369,28 @@ impl SyncEngine {
         // caller knows the run is incomplete rather than reporting success.
         if self.cancel.load(Ordering::Relaxed) {
             return Err(SyncError::Cancelled);
+        }
+
+        // --- Phase D: batched durability ------------------------------------
+        // One fsync per written file plus each touched directory, after the
+        // copy instead of inside it: a per-file fsync on USB serializes the
+        // copy pool and dominates small-file runs.
+        let mut dirs: HashSet<PathBuf> = HashSet::new();
+        for item in plan {
+            let dst = dst_root.join(&item.rel_path);
+            match item.action {
+                Action::Copy => {
+                    let _ = sync_file_at(&dst);
+                }
+                Action::LinkOrCopy | Action::Symlink | Action::CreateDir => {}
+                Action::Remove | Action::Skip => continue,
+            }
+            if let Some(parent) = dst.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+        for dir in &dirs {
+            let _ = sync_dir(dir);
         }
 
         Ok(state.into_stats(started.elapsed()))

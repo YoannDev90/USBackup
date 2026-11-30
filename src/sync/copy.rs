@@ -84,11 +84,8 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, buf: &mut [u8]) -> Result<u64> {
             total += n as u64;
         }
 
-        // Flush file data before the rename so a yanked key cannot expose a
-        // renamed-but-empty file. Errors here are non-fatal (some filesystems
-        // do not support sync); the batched end-of-run flush is the backstop.
-        let _ = writer.sync_data();
-
+        // No per-file fsync: the engine runs one batched flush at the end of
+        // the run, so a slow USB key does not serialize the copy pool.
         // Atomically move the temp into place.
         std::fs::rename(&temp, dst).map_err(|e| SyncError::io(dst, e))?;
 

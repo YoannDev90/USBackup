@@ -175,7 +175,7 @@ impl FlushJournal {
 
         // Then directory entries.
         for dir in &self.dirs {
-            match sync_dir_at(dir) {
+            match sync_dir(dir) {
                 Ok(()) => report.dirs_synced += 1,
                 Err(_) => report.errors += 1,
             }
@@ -212,13 +212,13 @@ pub fn sync_file_at(path: &Path) -> io::Result<()> {
 /// directory-entry durability there relies on `FlushFileBuffers` of the volume,
 /// which the OS does more eagerly anyway.
 #[cfg(unix)]
-fn sync_dir_at(dir: &Path) -> io::Result<()> {
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
     let file = File::open(dir)?;
     file.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_dir_at(_dir: &Path) -> io::Result<()> {
+pub fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
