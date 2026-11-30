@@ -15,25 +15,12 @@ use std::time::{Duration, Instant};
 use sysinfo::Disks;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static REPROBE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_enabled(v: bool) {
     ENABLED.store(v, Ordering::Relaxed);
 }
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
-}
-pub fn is_enabled() -> bool {
-    enabled()
-}
-pub fn set_reprobe(v: bool) {
-    REPROBE.store(v, Ordering::Relaxed);
-}
-pub fn reprobe() -> bool {
-    REPROBE.load(Ordering::Relaxed)
-}
-pub fn is_reprobe() -> bool {
-    reprobe()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -84,8 +71,6 @@ pub enum TuneError {
     DestMissing(String),
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
-    #[error("probe skipped: {0}")]
-    Skipped(String),
 }
 
 impl From<&Tuning> for EngineParams {

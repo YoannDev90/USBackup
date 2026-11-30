@@ -44,7 +44,6 @@ Log verbosity flags (combinable with any command):
 
 Smart probe flags (combinable with any command):
   --smart                   Probe target key before backup and tune engine
-  --reprobe                 Force re-probe even if tuning persisted
 
 Examples:
   cargo run -- --verbose
@@ -418,7 +417,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "-v" | "--verbose" => verbosity = (verbosity + 1).min(2),
             "-vv" => verbosity = 2,
             "--smart" => crate::tune::set_enabled(true),
-            "--reprobe" => crate::tune::set_reprobe(true),
             other => rest.push(other.to_string()),
         }
     }

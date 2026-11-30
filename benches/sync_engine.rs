@@ -20,6 +20,7 @@
 #[path = "../src/sync/mod.rs"]
 mod sync;
 #[path = "../src/tune/mod.rs"]
+#[allow(dead_code)] // the flag setters belong to the binary, not the bench
 mod tune;
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};

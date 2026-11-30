@@ -175,9 +175,6 @@ async fn inner_trigger_backup(
         }
         config
     };
-    #[cfg(not(windows))]
-    let device_config = device_config;
-
     if device_config.backup_rules.is_empty() {
         warn!(
             "Device '{}' has ZERO backup rules — nothing will be synced. \
@@ -266,7 +263,7 @@ async fn inner_trigger_backup(
 
         notifications::notify_backup_start(&device_config.name);
 
-        let tuning = resolve_tuning(&device_config, &usb_path);
+        let tuning = resolve_tuning(device_config, &usb_path);
         if let Some(t) = &tuning {
             if !t.hard_links {
                 for rule in &device_config.backup_rules {
@@ -639,6 +636,8 @@ fn resolve_tuning(device_config: &DeviceConfig, usb_path: &Path) -> Option<crate
     }
     match crate::tune::probe(usb_path) {
         Ok(t) => {
+            // Clamp whatever the probe measured to the engine's safe ranges.
+            let t = t.sanitized();
             info!(
                 "Smart tuning for {}: metadata_concurrency={}, bulk_concurrency={}, buffer_size={}, bulk_threshold={}, hard_links={}, symlinks={}, free_bytes={}",
                 device_config.name,

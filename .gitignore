@@ -28,3 +28,6 @@ rustc-ice-*.txt
 
 
 backup_config.toml
+
+# Agent workspace metadata
+.openhands/
