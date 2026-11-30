@@ -298,14 +298,6 @@ async fn inner_trigger_backup(
 
         let mut has_errors = false;
         for rule in &device_config.backup_rules {
-            // Safety: prevent absolute paths or traversal in the destination
-            if rule.destination_path.starts_with('/') {
-                warn!(
-                    "Destination path '{}' is absolute. Forcing relative to USB root.",
-                    rule.destination_path
-                );
-            }
-
             let sanitized_dest = match sanitize_dest(&rule.destination_path) {
                 Some(dest) => dest,
                 None => {
@@ -321,6 +313,13 @@ async fn inner_trigger_backup(
                     continue;
                 }
             };
+
+            if sanitized_dest != rule.destination_path {
+                warn!(
+                    "Destination path '{}' is not a plain relative path. Using '{}' under the USB root instead.",
+                    rule.destination_path, sanitized_dest
+                );
+            }
 
             let full_dest = usb_path.join(&sanitized_dest);
 
@@ -842,22 +841,49 @@ fn find_local_gitignore(source_path: &str) -> Result<std::path::PathBuf, std::io
 /// means the path would resolve to the device root itself (which a prune would
 /// empty).
 ///
-/// The result is always `/`-separated, whatever the platform: it is shown in
-/// logs, compared with index paths, and Windows accepts `/` in a `Path::join`.
+/// Both separators are accepted as such and the result is always
+/// `/`-separated, whatever the platform: it is shown in logs, compared with
+/// index paths, and Windows accepts `/` in a `Path::join`. Splitting by hand
+/// rather than with `Path::components` keeps a rule such as `//a/b` (a UNC
+/// share to Windows, two components to Unix) sanitising the same everywhere.
 pub(crate) fn sanitize_dest(destination_path: &str) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for component in Path::new(destination_path).components() {
-        if let std::path::Component::Normal(name) = component {
-            let name = name.to_string_lossy();
-            if !name.is_empty() {
-                parts.push(name.into_owned());
-            }
+    let mut rest = destination_path;
+    // Windows volume markers name the device, never a directory under it:
+    // `\\?\C:\dir` (verbatim), `C:\dir`, `C:/dir` and the drive-relative
+    // `C:dir` all collapse to `dir`.
+    loop {
+        let bytes = rest.as_bytes();
+        if rest.starts_with(r"\\?\") || rest.starts_with("//?/") {
+            rest = &rest[4..];
+        } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            rest = &rest[2..];
+        } else {
+            break;
         }
     }
+
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split(['/', '\\']) {
+        // Empty means a doubled separator; `.` and `..` would move the path; a
+        // bare `?` is the marker of `\\?\C:\`.
+        if matches!(part, "" | "." | ".." | "?") {
+            continue;
+        }
+        parts.push(part);
+    }
     if parts.is_empty() {
-        None
+        return None;
+    }
+
+    let dest = parts.join("/");
+    // Last line of defence: what we hand to `Path::join` must be plain names.
+    let all_plain = Path::new(&dest)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if all_plain {
+        Some(dest)
     } else {
-        Some(parts.join("/"))
+        None
     }
 }
 
@@ -954,8 +980,25 @@ mod tests {
             Some("backups/docs")
         );
         assert_eq!(sanitize_dest("//a/b").as_deref(), Some("a/b"));
-        #[cfg(windows)]
         assert_eq!(sanitize_dest(r"C:\backups").as_deref(), Some("backups"));
+        assert_eq!(sanitize_dest(r"C:backups").as_deref(), Some("backups"));
+        assert_eq!(sanitize_dest(r"\\?\C:\backups").as_deref(), Some("backups"));
+        assert_eq!(
+            sanitize_dest(r"\\server\share").as_deref(),
+            Some("server/share")
+        );
+    }
+
+    #[test]
+    fn sanitize_treats_both_separators_alike() {
+        assert_eq!(
+            sanitize_dest(r"backups\my_pc").as_deref(),
+            Some("backups/my_pc")
+        );
+        assert_eq!(sanitize_dest(r"..\..\etc").as_deref(), Some("etc"));
+        assert_eq!(sanitize_dest(r"a\..\..\b").as_deref(), Some("a/b"));
+        // A colon is only special at the start of the path.
+        assert_eq!(sanitize_dest("backups/a:b").as_deref(), Some("backups/a:b"));
     }
 
     #[test]
