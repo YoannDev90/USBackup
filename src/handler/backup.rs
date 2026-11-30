@@ -317,19 +317,36 @@ async fn inner_trigger_backup(
                 pb.finish_and_clear();
 
                 match join {
-                    Ok(Ok(summary)) => {
-                        info!("Success for {}", rule.source_path);
+                    Ok(Ok((summary, errors))) => {
                         debug!("sync-engine summary: {}", summary);
                         append_to_log(&device_config.name, &rule.source_path, &summary);
-                        if let Some(script) = &rule.post_backup_script {
-                            if !run_post_backup_script(
-                                script,
-                                &rule.source_path,
+                        if errors > 0 {
+                            error!(
+                                "Sync for {} completed with {} error(s)",
+                                rule.source_path, errors
+                            );
+                            append_to_log(
                                 &device_config.name,
-                            )
-                            .await
-                            {
-                                has_errors = true;
+                                &rule.source_path,
+                                &format!("PARTIAL: {}", summary),
+                            );
+                            notifications::notify_backup_error(
+                                &device_config.name,
+                                "Some files could not be copied. Check the logs.",
+                            );
+                            has_errors = true;
+                        } else {
+                            info!("Success for {}", rule.source_path);
+                            if let Some(script) = &rule.post_backup_script {
+                                if !run_post_backup_script(
+                                    script,
+                                    &rule.source_path,
+                                    &device_config.name,
+                                )
+                                .await
+                                {
+                                    has_errors = true;
+                                }
                             }
                         }
                     }
@@ -477,7 +494,7 @@ fn run_engine_sync(
     dest: &Path,
     progress: ProgressBar,
     tuning: Option<&crate::tune::Tuning>,
-) -> Result<String, SyncError> {
+) -> Result<(String, u64), SyncError> {
     use crate::sync::filter::Filter;
     use crate::sync::{RetentionPolicy, SnapshotStore, SyncEngine};
 
@@ -499,12 +516,15 @@ fn run_engine_sync(
         store
             .create_snapshot(src, &RetentionPolicy::default())
             .map(|r| {
-                format!(
-                    "snapshot {}: {} copied, {} linked, {} symlinks preserved",
-                    r.dir_name,
-                    r.stats.files_copied,
-                    r.stats.files_linked,
-                    r.stats.symlinks_preserved
+                (
+                    format!(
+                        "snapshot {}: {} copied, {} linked, {} symlinks preserved",
+                        r.dir_name,
+                        r.stats.files_copied,
+                        r.stats.files_linked,
+                        r.stats.symlinks_preserved
+                    ),
+                    0,
                 )
             })
     } else {
@@ -520,9 +540,12 @@ fn run_engine_sync(
             engine = engine.with_params(t.into());
         }
         engine.run(src, dest, rule.delete_missing).map(|s| {
-            format!(
-                "{} copied, {} removed, {} symlinks preserved ({} errors)",
-                s.files_copied, s.files_removed, s.symlinks_preserved, s.errors
+            (
+                format!(
+                    "{} copied, {} removed, {} symlinks preserved ({} errors)",
+                    s.files_copied, s.files_removed, s.symlinks_preserved, s.errors
+                ),
+                s.errors,
             )
         })
     }
@@ -719,5 +742,34 @@ mod engine_e2e {
             "gitignored tree must not be snapshotted"
         );
         assert!(!snap.join("dist/out.js").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_sync_reports_per_file_errors() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("ok.txt"), b"ok").unwrap();
+        // Opening a socket file for reading fails, giving one per-file error
+        // without needing a read-only filesystem.
+        let _sock = std::os::unix::net::UnixListener::bind(src.join("bad.sock")).unwrap();
+
+        let rule = BackupRule {
+            source_path: src.to_string_lossy().into_owned(),
+            destination_path: "dst".into(),
+            exclude: vec![],
+            delete_missing: false,
+            incremental: false,
+            post_backup_script: None,
+            unmount_after: false,
+        };
+
+        let (summary, errors) =
+            run_engine_sync(&rule, &dst, ProgressBar::hidden(), None).expect("run completes");
+
+        assert_eq!(errors, 1, "summary was: {}", summary);
+        assert!(dst.join("ok.txt").exists());
     }
 }
