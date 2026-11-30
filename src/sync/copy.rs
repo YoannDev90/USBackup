@@ -87,7 +87,7 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, buf: &mut [u8]) -> Result<u64> {
         // No per-file fsync: the engine runs one batched flush at the end of
         // the run, so a slow USB key does not serialize the copy pool.
         // Atomically move the temp into place.
-        std::fs::rename(&temp, dst).map_err(|e| SyncError::io(dst, e))?;
+        rename_into_place(&temp, dst).map_err(|e| SyncError::io(dst, e))?;
 
         // Preserve mtime/permissions. A failure here does not undo the copy.
         if let Err(e) = meta::copy_metadata(src, dst) {
@@ -107,6 +107,47 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, buf: &mut [u8]) -> Result<u64> {
     }
 
     written
+}
+
+/// Move `temp` onto `dst`, replacing it.
+///
+/// On Windows the rename fails with a sharing violation while an antivirus,
+/// the search indexer or a previously opened handle still holds either file;
+/// the window is milliseconds, so a short retry turns a failed backup into a
+/// slow one. Elsewhere a rename either works or fails for a real reason, and
+/// the loop runs once.
+fn rename_into_place(temp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    const ATTEMPTS: usize = 3;
+    #[cfg(not(windows))]
+    const ATTEMPTS: usize = 1;
+
+    let mut delay = std::time::Duration::from_millis(50);
+    for attempt in 1..=ATTEMPTS {
+        match std::fs::rename(temp, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < ATTEMPTS && is_transient(&e) => {
+                log::debug!("rename {} failed ({e}), retrying", dst.display());
+                std::thread::sleep(delay);
+                delay *= 3;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the loop returns on its last attempt")
+}
+
+/// Whether a rename error is a temporary sharing/access conflict. Windows
+/// codes: 5 = ACCESS_DENIED, 32 = SHARING_VIOLATION, 33 = LOCK_VIOLATION.
+fn is_transient(_e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(_e.raw_os_error(), Some(5) | Some(32) | Some(33))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +173,43 @@ mod tests {
 
         assert_eq!(n, payload.len() as u64);
         assert_eq!(fs::read(&dst).unwrap(), payload);
+    }
+
+    #[test]
+    fn rename_over_an_existing_file_replaces_it() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        let mut buf = bulk_buf();
+
+        fs::write(&src, b"first").unwrap();
+        copy_file_atomic(&src, &dst, &mut buf).unwrap();
+        fs::write(&src, b"second").unwrap();
+        copy_file_atomic(&src, &dst, &mut buf).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), b"second");
+    }
+
+    #[test]
+    fn rename_reports_a_missing_parent() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        fs::write(&src, b"x").unwrap();
+        let dst = dir.path().join("nope").join("dst.bin");
+
+        assert!(copy_file_atomic(&src, &dst, &mut bulk_buf()).is_err());
+        // The temp file was created in the same (missing) directory, so there
+        // is nothing to leak; the important part is the error is reported.
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn sharing_violations_are_transient_only_on_windows() {
+        let sharing = std::io::Error::from_raw_os_error(32);
+        let missing = std::io::Error::from_raw_os_error(2);
+
+        assert_eq!(is_transient(&sharing), cfg!(windows));
+        assert!(!is_transient(&missing));
     }
 
     #[test]
