@@ -438,15 +438,40 @@ async fn inner_trigger_backup(
     }
 }
 
+/// Turn a device name into a safe file stem: only ASCII alphanumerics, `.`,
+/// `_` and `-`. A name from a malicious key (`../../.bashrc`) must not escape
+/// the log directory.
+fn sanitize_log_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    // Trailing dots are invalid in Windows file names; all-dot names are
+    // directory references.
+    out.truncate(out.trim_end_matches('.').len());
+    if out.is_empty() {
+        out = "device".into();
+    }
+    out
+}
+
 fn get_log_path(device_name: &str) -> PathBuf {
+    let file_name = format!("{}.log", sanitize_log_name(device_name));
     if let Some(proj_dirs) = ProjectDirs::from("com", "usbackup", "USBackup") {
         let log_dir = proj_dirs.data_dir().join("logs");
         if !log_dir.exists() {
             let _ = std::fs::create_dir_all(&log_dir);
         }
-        return log_dir.join(format!("{}.log", device_name.replace(' ', "_")));
+        return log_dir.join(file_name);
     }
-    PathBuf::from(format!("{}.log", device_name.replace(' ', "_")))
+    PathBuf::from(file_name)
 }
 
 /// Maximum size of a per-device log file before it is rotated to `.1`.
@@ -890,5 +915,26 @@ mod device_binding {
     #[test]
     fn accepts_a_legacy_config_without_uuid() {
         assert!(config_matches_device(&config(None), 0x1234, 0x5678, "AAAA"));
+    }
+}
+
+#[cfg(test)]
+mod log_names {
+    use super::sanitize_log_name;
+
+    #[test]
+    fn a_device_name_cannot_escape_the_log_directory() {
+        assert_eq!(sanitize_log_name("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(sanitize_log_name("/root"), "_root");
+        assert!(!sanitize_log_name("a/b").contains('/'));
+        assert!(!sanitize_log_name("C:\\Windows").contains('\\'));
+    }
+
+    #[test]
+    fn empty_and_dot_names_get_a_fallback() {
+        assert_eq!(sanitize_log_name(""), "device");
+        assert_eq!(sanitize_log_name(".."), "device");
+        assert_eq!(sanitize_log_name("My Key"), "My_Key");
+        assert_eq!(sanitize_log_name("abc."), "abc");
     }
 }
