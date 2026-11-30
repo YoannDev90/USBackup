@@ -151,6 +151,7 @@ exclude = ["*.tmp", "cache/"]
 delete_missing = true        # mirror mode: remove files deleted from source
 incremental = true           # time-stamped snapshots via hard links
 unmount_after = true         # auto-unmount when done
+durability = "batched_final"  # none | batched_final | volume (Linux) | per_file
 post_backup_script = "notify-send 'Backup done!'"
 ```
 

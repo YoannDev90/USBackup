@@ -237,6 +237,18 @@ pub async fn run_wizard(
         false
     };
 
+    // The flush policy is a speed/safety trade the user can only make if we
+    // ask: a key that is never pulled mid-run does not need any fsync, while a
+    // cheap stick is better served by the default whole-tree flush.
+    let options = durability_options();
+    let labels: Vec<&str> = options.iter().map(|(label, _)| *label).collect();
+    let chosen = Select::new()
+        .with_prompt("When should written data be forced to the key (durability)?")
+        .items(&labels)
+        .default(0)
+        .interact()?;
+    let durability = options[chosen].1;
+
     let post_script: String = Input::new()
         .with_prompt("Optional post-backup shell command (leave empty for none)")
         .allow_empty(true)
@@ -266,7 +278,7 @@ pub async fn run_wizard(
             snapshot_retention,
             post_backup_script: post_backup_script.clone(),
             unmount_after,
-            durability: crate::sync::Durability::default(),
+            durability,
         });
     }
 
@@ -291,6 +303,32 @@ pub async fn run_wizard(
     );
 
     Ok(())
+}
+
+/// The durability choices offered, with the platform-appropriate set:
+/// `Volume` is a `syncfs` and only exists on Linux.
+fn durability_options() -> Vec<(&'static str, crate::sync::Durability)> {
+    use crate::sync::Durability;
+
+    let mut options = vec![(
+        "After the run, in parallel (recommended)",
+        Durability::BatchedFinal,
+    )];
+    if cfg!(target_os = "linux") {
+        options.push((
+            "Once per volume with syncfs (fastest on a key holding only backups)",
+            Durability::Volume,
+        ));
+    }
+    options.push((
+        "After every file (slow, for fragile media)",
+        Durability::PerFile,
+    ));
+    options.push((
+        "Never (fastest, loses the tail if the key is pulled mid-run)",
+        Durability::None,
+    ));
+    options
 }
 
 /// Destination folder for each selected source.
@@ -354,6 +392,25 @@ fn join_dest(base: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn durability_choices_are_offered_in_speed_order() {
+        let options = super::durability_options();
+        // The recommended default is first, so an Enter keeps the safe choice.
+        assert_eq!(options[0].1, crate::sync::Durability::BatchedFinal);
+        // Every option is distinct: the select index maps back to one mode.
+        let mut modes: Vec<_> = options.iter().map(|(_, m)| *m).collect();
+        modes.sort_by_key(|m| format!("{m:?}"));
+        modes.dedup();
+        assert_eq!(modes.len(), options.len());
+        // syncfs exists on Linux only, so the choice must follow the platform.
+        assert_eq!(
+            options
+                .iter()
+                .any(|(_, m)| *m == crate::sync::Durability::Volume),
+            cfg!(target_os = "linux")
+        );
+    }
+
     use super::*;
 
     fn sources(paths: &[&str]) -> Vec<String> {
