@@ -158,23 +158,6 @@ async fn inner_trigger_backup(
         .unwrap_or_else(|| device_config.name.clone());
     let _backup_guard = crate::backup_lock::lock(&lock_key).await;
 
-    // Windows: the rsync port cannot create the hard links that
-    // incremental snapshots rely on, so they would silently lose their
-    // deduplication. Clear the flag before any consumer reads it.
-    #[cfg(windows)]
-    let device_config = {
-        let mut config = device_config.clone();
-        for rule in &mut config.backup_rules {
-            if rule.incremental {
-                warn!(
-                    "incremental snapshots are disabled on Windows (hard links unavailable); '{}' runs as a plain mirror",
-                    rule.source_path
-                );
-                rule.incremental = false;
-            }
-        }
-        config
-    };
     if device_config.backup_rules.is_empty() {
         warn!(
             "Device '{}' has ZERO backup rules — nothing will be synced. \

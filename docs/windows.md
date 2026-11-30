@@ -5,11 +5,8 @@ Scheduler background agent. Releases ship x64 and arm64 `.exe`.
 
 ## Requirements
 
-- **rsync** — a native MSVC build such as
-  [nuket/rsync-windows](https://github.com/nuket/rsync-windows)
-  (x64 / arm64), present on `PATH` as `rsync`.
-- Nothing else: Windows mounts removable drives by itself, so there is no
-  `udisksctl` equivalent to install.
+- **Nothing to install** — the sync engine is built in, and Windows mounts
+  removable drives by itself, so there is no `udisksctl` equivalent either.
 
 ## Install
 
@@ -37,12 +34,9 @@ notifications and `%APPDATA%` access keep working.
 - **Discovery & mounting** — devices come from WMI (`Win32_DiskDrive`
   joined to `Win32_LogicalDisk` by volume serial); Windows mounts
   removable drives itself, so there is no `udisksctl` step.
-- **Incremental snapshots are off** — the native
-  [nuket/rsync-windows](https://github.com/nuket/rsync-windows) port
-  cannot create the hard links `--link-dest` relies on, so `incremental`
-  is forced to `false` at backup time (a warning is logged when a key
-  asks for it) and every backup runs as a plain mirror: no `latest` link,
-  no snapshot history. Linux and macOS keep both.
+- **Incremental snapshots** — supported on NTFS (same-volume hard links).
+  If the key is formatted exFAT/FAT32, links fail and the engine falls back
+  to copying, which still produces a correct snapshot at more disk cost.
 - **SmartScreen** — release `.exe` files are not code-signed yet;
   SmartScreen may prompt on first launch ("More info" → "Run anyway").
 
@@ -52,5 +46,5 @@ notifications and `%APPDATA%` access keep working.
 | :-- | :-- |
 | Local config (secret key + whitelists) | `%APPDATA%\usbackup\USBackup\config\backup_config.toml` |
 | Pending device queue | `%APPDATA%\usbackup\USBackup\config\pending_devices.toml` |
-| Per-device rsync logs | `%APPDATA%\usbackup\USBackup\data\logs\<name>.log` |
+| Per-device backup logs | `%APPDATA%\usbackup\USBackup\data\logs\<name>.log` |
 | Scheduled task | Task Scheduler task `USBackup` (`schtasks /Query /TN USBackup`) |

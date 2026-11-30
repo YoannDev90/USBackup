@@ -6,8 +6,8 @@ universal binary (Apple Silicon + Intel).
 
 ## Requirements
 
-- **Nothing to install** — `rsync` and `diskutil` ship with macOS, and
-  volumes auto-mount under `/Volumes`.
+- **Nothing to install** — the sync engine is built in, `diskutil` ships
+  with macOS, and volumes auto-mount under `/Volumes`.
 
 ## Install
 
@@ -51,6 +51,6 @@ access keep working; stdout/stderr go to `~/Library/Logs/usbackup.log`.
 | :-- | :-- |
 | Local config (secret key + whitelists) | `~/Library/Application Support/com.usbackup.USBackup/backup_config.toml` |
 | Pending device queue | `~/Library/Application Support/com.usbackup.USBackup/pending_devices.toml` |
-| Per-device rsync logs | `~/Library/Application Support/com.usbackup.USBackup/logs/<name>.log` |
+| Per-device backup logs | `~/Library/Application Support/com.usbackup.USBackup/logs/<name>.log` |
 | launchd LaunchAgent | `~/Library/LaunchAgents/com.usbackup.agent.plist` |
 | Agent output | `~/Library/Logs/usbackup.log` |

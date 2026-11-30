@@ -5,7 +5,55 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The native sync engine is the only backend** — `rsync` is no longer
+  required or invoked; the `sync-engine` cargo feature is an accepted no-op
+  so existing build scripts keep working. Incremental snapshots now use
+  `fs::hard_link` directly and are available on Windows NTFS.
+
 ### Added
+
+- **`--once`** — back up the keys plugged in right now and exit, for cron
+  and systemd timers.
+- **Per-rule snapshot retention** — `snapshot_retention` in `.usbackup.toml`
+  (asked for by the wizard, default 10) keeps only the N newest snapshots.
+
+### Fixed
+
+- **Type changes converge** — a file replaced by a directory, or the reverse,
+  no longer fails the copy with `EISDIR`/`ENOTDIR`; the destination entry is
+  removed first. A destination symlink can no longer redirect a write outside
+  the backup root.
+- **Partial runs are failures** — per-file errors and failed post-backup
+  scripts make the run report failure (no success notification, non-zero
+  status) instead of a green "backup finished".
+- **No orphan snapshots** — a snapshot whose copy fails is removed instead of
+  being left half-written in the manifest's directory.
+- **Config writes are atomic** — config and `.usbackup.toml` writes go to a
+  temporary file, fsync and rename (mode `0600`), never follow a symlink, and
+  an empty HMAC key is refused instead of signing everything.
+- **Signed payload is unambiguous and device-bound** — values are escaped
+  before hashing, and a config whose vendor/product/UUID does not match the
+  key that triggered the event is rejected.
+- **Prune protects the snapshot store** — excludes are honoured and the
+  snapshot directories are never deleted by a mirror prune.
+- **Destinations are validated by component** — absolute prefixes, `..` and
+  `.` are dropped, and a destination that resolves to the device root is
+  refused (a mirror prune there would empty the key).
+- **Log names are sanitized** — a device name such as `../../.bashrc` can no
+  longer append to an arbitrary file.
+- **One backup per device at a time** — a repeated udev event or a manual run
+  cannot write and prune the same destination concurrently.
+- **Unmount works with spaces** — octal escapes in `/proc/self/mounts`
+  (`\040`) are decoded before `udisksctl unmount`.
+- **Daemon fails loudly** — a USB watch initialization error now exits
+  non-zero instead of looking like a clean shutdown. Windows no longer
+  advertises an unmount it cannot perform.
+- **Fsync batching** — one flush per written file and touched directory at
+  the end of a run instead of one per file during the copy, which serialized
+  small-file runs on USB.
+
 
 - **`--smart` flag** — before a backup, probe the target key (bounded in
   files, bytes and wall time) and derive the engine tuning
@@ -14,7 +62,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   space). Shared `src/tune` module used by both the CLI and the criterion
   bench (`smart_probe` group). Probe failures degrade gracefully to
   defaults; a backup is never blocked by the probe.
-  - `--reprobe` forces a fresh probe even when a tuning is already known.
   - Tuning is applied to both the plain sync and incremental snapshot paths
     via `EngineParams` / `SyncEngine::with_params` /
     `SnapshotStore::with_params`; `Tuning::sanitized()` clamps persisted

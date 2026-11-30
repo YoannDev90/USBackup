@@ -7,11 +7,11 @@ mounting through `udisksctl`. Releases ship amd64 and arm64 binaries.
 
 | Distro | Command |
 | :-- | :-- |
-| Debian / Ubuntu | `sudo apt install libudev-dev pkg-config rsync` |
-| Fedora / RHEL | `sudo dnf install libudev-devel pkg-config rsync` |
+| Debian / Ubuntu | `sudo apt install libudev-dev pkg-config` |
+| Fedora / RHEL | `sudo dnf install libudev-devel pkg-config` |
 
-`libudev-dev` and `pkg-config` are build dependencies; `rsync` and
-`udisksctl` (part of `udisks2`) are required at runtime.
+`libudev-dev` and `pkg-config` are build dependencies; `udisksctl` (part of
+`udisks2`) is required at runtime. Backups need no external sync tool.
 
 ## Install
 
@@ -56,8 +56,8 @@ systemctl --user status usbackup.service
   by VID/PID of the triggering device *and* filesystem UUID; the key is
   mounted with `udisksctl` and unmounted through the resolved `/dev/...`
   block device node.
-- **Incremental snapshots** — fully supported (`rsync --link-dest`
-  hard-link versioning with a `latest` symlink).
+- **Incremental snapshots** — fully supported (hard-link versioning with a
+  `latest` symlink).
 - **Headless** — running without a TTY (e.g. under systemd) queues unknown
   devices as *pending* and raises a desktop notification pointing to
   `usbackup approve <uuid>`.
@@ -68,5 +68,5 @@ systemctl --user status usbackup.service
 | :-- | :-- |
 | Local config (secret key + whitelists) | `~/.config/usbackup/backup_config.toml` (`0600`) |
 | Pending device queue | `~/.config/usbackup/pending_devices.toml` |
-| Per-device rsync logs | `~/.local/share/usbackup/logs/<name>.log` (rotated at 10 MB) |
+| Per-device backup logs | `~/.local/share/usbackup/logs/<name>.log` (rotated at 10 MB) |
 | systemd user service | `~/.config/systemd/user/usbackup.service` |

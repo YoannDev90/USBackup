@@ -2,13 +2,13 @@
 
 <p align="center"><img src="assets/logo/wordmark.svg" alt="USBackup" width="320"></p>
 
-Automated USB backup agent written in Rust. Runs in the background, detects USB keys the instant they are plugged in, and runs signed `rsync` backups from your machine to the key.
+Automated USB backup agent written in Rust. Runs in the background, detects USB keys the instant they are plugged in, and backs up your folders with a native, in-process sync engine — no external `rsync`, no shell.
 
 ```
 $ usbackup
 [+] Device detected: SanDisk Ultra (0951:1666)
     → uuid=ABCD-1234  whitelisted, starting backup
-    → rsync -avP --delete ~/Documents/ /run/media/…/backups/docs
+    → syncing ~/Documents → /run/media/…/backups/docs (mirror, 1 204 files)
 [✓] Backup finished for SanDisk Ultra
 ```
 
@@ -22,7 +22,7 @@ $ usbackup
 - **Zero-trust config** — backup rules live *on the key* (`.usbackup.toml`) and are HMAC-SHA256 signed with a per-machine secret; a tampered or foreign config is rejected outright.
 - **UUID + VID/PID identification** — each key is matched by filesystem UUID *and* the vendor/product IDs of the device that triggered the event, so a second plugged-in key is never misidentified.
 - **Three device actions** — `Whitelist` (auto-backup), `AskEachTime` (confirm each plug-in), `IgnoreForever` (skip silently).
-- **Incremental snapshots** — `rsync --link-dest` hard-link versioning with a `latest` symlink; minimal disk usage, full history. Disabled on Windows ([details](docs/windows.md#behaviour--quirks)).
+- **Incremental snapshots** — hard-link versioning with a `latest` symlink; minimal disk usage, full history. Per-rule retention keeps the N newest snapshots.
 - **Auto-mount / unmount** — `udisksctl` mount on detection on Linux (Windows and macOS mount volumes natively), optional unmount after a successful backup (resolved to the real block device node).
 - **Smart exclusions** — per-rule excludes, bundled defaults, optional `.gitignore` templates fetched from GitHub, and local `.gitignore` detection.
 - **Headless-safe** — without a TTY (systemd, launchd, scheduled task) unknown devices are queued as *pending* and a desktop notification tells you to run `usbackup approve <uuid>`.
@@ -31,7 +31,7 @@ $ usbackup
 - **Interactive wizard** — first plug-in launches a guided setup (name, source folders, exclusions, snapshot mode, unmount, post-script).
 - **Background service** — one flag installs and enables the native user-level agent (systemd, Task Scheduler or launchd).
 - **Verbose logging** — `-v` (debug) / `-vv` (trace) / `-q` (warn), or `RUST_LOG` for fine-grained control.
-- **Native sync engine** — opt-in pure-Rust backend (`--features sync-engine`) that runs in-process with no external `rsync`; see [Native sync engine](#native-sync-engine-opt-in).
+- **Native sync engine** — pure-Rust, in-process, bounded parallelism (bulk vs metadata work classes); see [Native sync engine](#native-sync-engine).
 
 ## Supported OS
 
@@ -78,7 +78,7 @@ Or grab a prebuilt binary from the [Releases](https://github.com/YoannDev90/USBa
 Dependencies, service setup, platform behaviour and file locations:
 
 - **[Linux](docs/linux.md)** — distro packages, systemd user service, udev + `udisksctl`, XDG paths.
-- **[Windows](docs/windows.md)** — rsync MSVC port, Task Scheduler task, WMI discovery, quirks.
+- **[Windows](docs/windows.md)** — Task Scheduler task, WMI discovery, NTFS hard links, quirks.
 - **[macOS](docs/macos.md)** — launchd LaunchAgent, `diskutil` discovery, Gatekeeper, universal binary.
 
 ## Quick start
@@ -111,7 +111,7 @@ flowchart TB
     G -->|Yes| S{--smart?}
     S -->|Yes| T[Probe key + tune engine]
     S -->|No| U[Default knobs]
-    T --> I[Sync: rsync or sync-engine]
+    T --> I[Sync: native engine]
     U --> I
     I --> J[Post-backup: script + unmount]
     J --> K([Notifications])
@@ -121,7 +121,7 @@ flowchart TB
 2. **Identify** — resolve the USB partitions of the triggering device (`udev` on Linux, WMI on Windows, `diskutil` on macOS), match by VID/PID, read the filesystem UUID.
 3. **Authorize** — check the UUID against the local whitelist / ask-each-time / ignore lists.
 4. **Verify** — mount the key, read `.usbackup.toml`, check the HMAC-SHA256 signature against the machine-local secret. A mismatch (tampering, config from another machine) aborts the backup and raises a security alert.
-5. **Execute** — for each backup rule, run `rsync` (optionally `--link-dest` snapshots, `--delete` mirror mode), then post-backup actions.
+5. **Execute** — for each backup rule, run the native sync engine (plain mirror or hard-link snapshots), then post-backup actions.
 
 ### Device actions
 
@@ -159,19 +159,18 @@ Config, logs and service definitions live where each platform expects
 them — see the *File locations* table in the [platform guides](#platform-guides)
 ([linux](docs/linux.md#file-locations) · [windows](docs/windows.md#file-locations) · [macos](docs/macos.md#file-locations)).
 
-## Native sync engine (opt-in)
+## Native sync engine
 
-Beyond the default `rsync` backend, USBackup ships a pure-Rust sync engine
-that runs entirely in-process — no child process, no shell, no C toolchain.
-It is portable by construction (Linux, macOS, Windows) and is the intended
-replacement for the `rsync` dependency.
+USBackup backs up with a pure-Rust sync engine that runs entirely in-process —
+no child process, no shell, no external tool. It is portable by construction
+(Linux, macOS, Windows) and is the only backend: `rsync` is no longer a
+dependency.
 
-```bash
-cargo build --release --features sync-engine
-```
-
-`rsync` stays the default backend until the engine is validated end-to-end on
-every supported platform; the feature flag keeps that switch explicit.
+The engine scans and compares by metadata (mtime + size, 2 s tolerance for
+FAT/exFAT), splits work into bulk and metadata pools, copies through a
+per-worker buffer, and writes each file to a temporary name before an atomic
+rename. Durability is batched: one fsync per written file plus each touched
+directory, at the end of the run.
 
 ### Capabilities
 
@@ -225,7 +224,7 @@ Commands (default = daemon):
 
 Log verbosity flags (combinable with any command):
   (none)                    info   — normal runtime events
-  -v,  --verbose            debug  — USB scan details, rsync command
+  -v,  --verbose            debug  — USB scan details, sync engine
                                    lines, mount search, config decisions
   -vv                       trace  — everything, incl. per-line hotplug
   -q,  --quiet              warn   — warnings and errors only
@@ -263,18 +262,17 @@ Unit tests cover the HMAC sign/verify round-trip, tamper detection, canonical se
 - [x] HMAC-SHA256 signature verification.
 - [x] Automatic partition mounting via `udisksctl`.
 - [x] Platform-native config and log paths (XDG, `%APPDATA%`, `~/Library`).
-- [x] Incremental snapshots (`--link-dest`).
+- [x] Incremental snapshots (hard links + `latest` symlink).
 - [x] Post-backup actions (script + unmount, supervised).
 - [x] Desktop notifications.
 - [x] Device actions: Whitelist / AskEachTime / IgnoreForever.
 - [x] Headless approval via CLI (`approve`, `list-devices`).
 - [x] Verbose logging (`-v` / `-vv` / `-q` / `RUST_LOG`).
 - [x] Unit tests for crypto and path sanitization.
-- [x] Native sync engine (opt-in, `--features sync-engine`).
+- [x] Native sync engine (default backend).
 - [ ] Multi-target backup (SSH / cloud).
 - [ ] Log rotation beyond single-file `.1` backup.
 - [ ] Backup scheduling / interval triggers.
-- [ ] Sync engine as the default backend (replace `rsync`).
 
 ## License
 

@@ -2,7 +2,7 @@
 pkgname=usbackup
 pkgver=1.0.0
 pkgrel=1
-pkgdesc="Automated USB backup agent: detects USB keys and runs signed rsync backups"
+pkgdesc="Automated USB backup agent: detects USB keys and runs signed backups with a native sync engine"
 arch=('x86_64')
 url="https://github.com/yourname/USBackup"
 license=('MIT')
