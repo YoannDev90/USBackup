@@ -30,6 +30,8 @@ Commands (default = daemon):
   list-devices              List approved / ask-each-time / ignored /
                             pending devices
   --once                    Back up the keys plugged in right now, then exit
+  --dry-run                 Plan the run and report what would change; write
+                            nothing (combine with --once or the daemon)
   --install-service         Install and enable the background service
   --help, -h                Show this help
   --version, -V             Show version
@@ -213,12 +215,15 @@ fn handle_new_device_noninteractive(vid: u16, pid: u16, product: &str, uuid: &st
     );
 }
 
-async fn run_daemon(once: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn run_daemon(
+    once: bool,
+    dry_run: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     check_dependencies()?;
     // Note: systemd service install is now an explicit --install-service flag.
 
     if once {
-        return run_once().await;
+        return run_once(dry_run).await;
     }
 
     info!("USBackup service started. Waiting for devices...");
@@ -236,7 +241,7 @@ async fn run_daemon(once: bool) -> Result<(), Box<dyn std::error::Error + Send +
                 let vid = device.vendor_id();
                 let pid = device.product_id();
                 let product = device.product_string().unwrap_or("Unknown").to_string();
-                handle_connected(vid, pid, product, false).await;
+                handle_connected(vid, pid, product, false, dry_run).await;
             }
             HotplugEvent::Disconnected(_) => {
                 info!("[-] Device disconnected");
@@ -249,7 +254,7 @@ async fn run_daemon(once: bool) -> Result<(), Box<dyn std::error::Error + Send +
 
 /// `--once`: process the keys already plugged in, then exit. Useful for a
 /// systemd timer or cron, and for testing without a hotplug event.
-async fn run_once() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn run_once(dry_run: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use nusb::MaybeFuture;
     let devices = nusb::list_devices()
         .wait()
@@ -262,14 +267,14 @@ async fn run_once() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             continue;
         }
         let product = device.product_string().unwrap_or("Unknown").to_string();
-        handle_connected(vid, pid, product, true).await;
+        handle_connected(vid, pid, product, true, dry_run).await;
     }
     Ok(())
 }
 
 /// Handle one connected device. `wait` runs the backup inline (`--once`)
 /// instead of spawning it, so the process does not exit mid-backup.
-async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool) {
+async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool, dry_run: bool) {
     {
         let device_key = format!("{:04x}:{:04x}", vid, pid);
 
@@ -337,7 +342,7 @@ async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool) {
                 // Whitelist: run the backup automatically
                 if wait {
                     if let Some(dev_conf) =
-                        crate::handler::trigger_backup_by_uuid(vid, pid, &uuid).await
+                        crate::handler::trigger_backup_by_uuid(vid, pid, &uuid, dry_run).await
                     {
                         info!("Backup finished for {}", dev_conf.name);
                     }
@@ -345,7 +350,7 @@ async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool) {
                     tokio::spawn(async move {
                         // Wait for the key to mount so its local config can be read
                         if let Some(dev_conf) =
-                            crate::handler::trigger_backup_by_uuid(vid, pid, &uuid).await
+                            crate::handler::trigger_backup_by_uuid(vid, pid, &uuid, dry_run).await
                         {
                             info!("Backup finished for {}", dev_conf.name);
                         }
@@ -354,7 +359,7 @@ async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool) {
             } else if wait {
                 // An explicit one-shot run is itself the confirmation.
                 if let Some(dev_conf) =
-                    crate::handler::trigger_backup_by_uuid(vid, pid, &uuid).await
+                    crate::handler::trigger_backup_by_uuid(vid, pid, &uuid, dry_run).await
                 {
                     info!("Backup finished for {}", dev_conf.name);
                 }
@@ -375,7 +380,8 @@ async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool) {
                         if run_now {
                             tokio::spawn(async move {
                                 if let Some(dev_conf) =
-                                    crate::handler::trigger_backup_by_uuid(vid, pid, &uuid).await
+                                    crate::handler::trigger_backup_by_uuid(vid, pid, &uuid, dry_run)
+                                        .await
                                 {
                                     info!("Backup finished for {}", dev_conf.name);
                                 }
@@ -424,6 +430,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // the subcommand dispatcher. RUST_LOG still wins when set.
     let mut verbosity = 0u8; // 0=info, 1=debug, 2=trace
     let mut quiet = false;
+    let mut dry_run = false;
     let mut rest: Vec<String> = Vec::new();
     for arg in &args {
         match arg.as_str() {
@@ -431,6 +438,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "-v" | "--verbose" => verbosity = (verbosity + 1).min(2),
             "-vv" => verbosity = 2,
             "--smart" => crate::tune::set_enabled(true),
+            "--dry-run" => dry_run = true,
             other => rest.push(other.to_string()),
         }
     }
@@ -474,13 +482,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         // Service backends launch the agent with this explicit token
         // (usbackup.xml, usbackup.plist); bare invocation does the same.
-        Some("daemon") => run_daemon(false).await,
-        Some("--once") => run_daemon(true).await,
+        Some("daemon") => run_daemon(false, dry_run).await,
+        Some("--once") => run_daemon(true, dry_run).await,
         Some(other) => {
             eprintln!("Unknown argument: {}\n", other);
             eprintln!("{}", USAGE);
             std::process::exit(2);
         }
-        None => run_daemon(false).await,
+        None => run_daemon(false, dry_run).await,
     }
 }

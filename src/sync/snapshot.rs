@@ -44,7 +44,7 @@
 //! from *other* snapshots to the same inodes stay intact, so survivors are
 //! never disturbed (§8.5).
 
-use crate::sync::compare::{classify, Action, PlanItem, Verdict};
+use crate::sync::compare::{bytes_to_copy, classify, Action, PlanItem, Verdict};
 use crate::sync::engine::SyncEngine;
 use crate::sync::error::{Result, SyncError};
 use crate::sync::filter::Filter;
@@ -121,6 +121,31 @@ pub struct SnapshotReport {
     pub stats: Stats,
     /// Snapshot directories removed by retention.
     pub removed: Vec<String>,
+}
+
+/// A snapshot plan computed without writing anything (`--dry-run`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotPreview {
+    /// Directory name the snapshot would get.
+    pub dir_name: String,
+    /// Files (regular files + symlinks) the snapshot would hold.
+    pub files: u64,
+    /// Bytes of regular-file data the snapshot would hold.
+    pub bytes: u64,
+    /// Bytes that would be copied rather than hard-linked from the base.
+    pub to_copy: u64,
+    /// Number of files that would be copied rather than linked.
+    pub to_copy_files: u64,
+}
+
+/// Intermediate state of [`SnapshotStore::prepare`].
+struct Prepared {
+    manifest: SnapshotManifest,
+    src_index: TreeIndex,
+    base_dir: Option<PathBuf>,
+    dir_name: String,
+    plan: Vec<PlanItem>,
+    now: DateTime<Utc>,
 }
 
 /// The on-key snapshot layout: where snapshot directories live and where the
@@ -237,18 +262,9 @@ impl SnapshotStore {
         name
     }
 
-    /// Create a new snapshot of `src_root` and apply `policy`.
-    ///
-    /// The newest existing snapshot is the **base**: files unchanged against it
-    /// (same size, mtime within tolerance — via [`classify`]) are hard-linked;
-    /// everything else is copied from the source. Directories and symlinks are
-    /// created/recreated by the engine as in a normal sync.
-    pub fn create_snapshot(
-        &self,
-        src_root: &Path,
-        policy: &RetentionPolicy,
-    ) -> Result<SnapshotReport> {
-        let mut manifest = self.load()?;
+    /// Everything a snapshot needs, computed without touching the disk.
+    fn prepare(&self, src_root: &Path) -> Result<Prepared> {
+        let manifest = self.load()?;
 
         // The base is the newest snapshot that still exists on disk.
         let base_dir = manifest
@@ -270,13 +286,64 @@ impl SnapshotStore {
 
         let now = Utc::now();
         let dir_name = self.unique_dir_name(&manifest, now);
+        let plan = build_snapshot_plan(&src_index, &base_index);
+        Ok(Prepared {
+            manifest,
+            src_index,
+            base_dir,
+            dir_name,
+            plan,
+            now,
+        })
+    }
+
+    /// What [`SnapshotStore::create_snapshot`] would do, without doing it.
+    ///
+    /// Used by `--dry-run`: no directory, no manifest entry, no retention.
+    pub fn preview(&self, src_root: &Path) -> Result<SnapshotPreview> {
+        let prepared = self.prepare(src_root)?;
+        Ok(SnapshotPreview {
+            dir_name: prepared.dir_name,
+            files: prepared.src_index.iter().filter(|e| !e.is_dir).count() as u64,
+            bytes: prepared
+                .src_index
+                .iter()
+                .filter(|e| !e.is_dir && !e.is_symlink)
+                .map(|e| e.len)
+                .sum(),
+            to_copy: bytes_to_copy(&prepared.plan),
+            to_copy_files: prepared
+                .plan
+                .iter()
+                .filter(|p| p.action == Action::Copy)
+                .count() as u64,
+        })
+    }
+
+    /// Create a new snapshot of `src_root` and apply `policy`.
+    ///
+    /// The newest existing snapshot is the **base**: files unchanged against it
+    /// (same size, mtime within tolerance — via [`classify`]) are hard-linked;
+    /// everything else is copied from the source. Directories and symlinks are
+    /// created/recreated by the engine as in a normal sync.
+    pub fn create_snapshot(
+        &self,
+        src_root: &Path,
+        policy: &RetentionPolicy,
+    ) -> Result<SnapshotReport> {
+        let Prepared {
+            mut manifest,
+            src_index,
+            base_dir,
+            dir_name,
+            plan,
+            now,
+        } = self.prepare(src_root)?;
         let new_dir = self.backups_dir.join(&dir_name);
         fs::create_dir_all(&new_dir).map_err(|e| SyncError::io(&new_dir, e))?;
 
-        let plan = build_snapshot_plan(&src_index, &base_index);
-
         if let crate::sync::SpaceVerdict::Short { needed, free } = crate::sync::preflight::verdict(
-            crate::sync::compare::bytes_to_copy(&plan),
+            bytes_to_copy(&plan),
             (self.free_bytes_fn)(&self.backups_dir),
         ) {
             // Nothing was copied yet, but the empty directory was created: do
@@ -420,6 +487,22 @@ pub fn build_snapshot_plan(src_index: &TreeIndex, base_index: &TreeIndex) -> Vec
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn preview_reports_counts_and_creates_nothing() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path());
+
+        let preview = store.preview(&src).unwrap();
+
+        assert!(preview.files >= 3, "got {:?}", preview);
+        assert!(preview.bytes >= 12);
+        assert!(preview.to_copy_files >= 3);
+        assert!(!store.backups_dir.join(&preview.dir_name).exists());
+        assert!(!store.manifest_path.exists());
+    }
 
     #[test]
     fn snapshot_refuses_to_start_without_space_and_leaves_nothing_behind() {

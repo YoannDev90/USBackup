@@ -55,7 +55,8 @@ pub use pipeline::copy_file_pipelined;
 pub use preflight::{check_plan, SpaceVerdict};
 pub use progress::{Progress, Stats};
 pub use snapshot::{
-    RetentionPolicy, SnapshotEntry, SnapshotManifest, SnapshotReport, SnapshotStore,
+    RetentionPolicy, SnapshotEntry, SnapshotManifest, SnapshotPreview, SnapshotReport,
+    SnapshotStore,
 };
 pub use sparse::{copy_sparse, is_sparse};
 pub use symlink::{recreate_symlink, LinkTarget, SymlinkManifest};

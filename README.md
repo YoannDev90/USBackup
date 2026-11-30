@@ -218,6 +218,7 @@ Commands (default = daemon):
   list-devices              List approved / ask-each-time / ignored /
                             pending devices
   --once                    Back up the keys plugged in right now, then exit
+  --dry-run                 Plan the run, report what would change, write nothing
   --install-service         Install and enable the background service
   --help, -h                Show help
   --version, -V             Show version
@@ -240,6 +241,7 @@ usbackup list-devices                 # show all known devices
 usbackup approve ABCD-1234            # approve a device queued by a headless run
 usbackup approve ABCD-1234 --configure  # approve + launch the wizard now
 usbackup --once                       # one-shot run for a cron/timer job
+usbackup --once --dry-run -v          # show what a run would copy and remove
 usbackup --install-service            # set up the background service
 ```
 

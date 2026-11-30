@@ -18,10 +18,15 @@ use tokio::process::Command as TokioCommand;
 #[allow(dead_code)]
 pub async fn trigger_backup(device_config: &DeviceConfig) {
     let mut dc = device_config.clone();
-    inner_trigger_backup(&mut dc, None).await;
+    inner_trigger_backup(&mut dc, None, false).await;
 }
 
-pub async fn trigger_backup_by_uuid(vid: u16, pid: u16, uuid: &str) -> Option<DeviceConfig> {
+pub async fn trigger_backup_by_uuid(
+    vid: u16,
+    pid: u16,
+    uuid: &str,
+    dry_run: bool,
+) -> Option<DeviceConfig> {
     info!(
         "Waiting for device {} to be mounted to load local config...",
         uuid
@@ -116,7 +121,7 @@ pub async fn trigger_backup_by_uuid(vid: u16, pid: u16, uuid: &str) -> Option<De
             if crate::storage::verify_signature(&conf, &main_config.secret_key) {
                 info!("Local config loaded and verified from {:?}", mount_point);
                 let mut conf = conf;
-                inner_trigger_backup(&mut conf, Some(mount_point)).await;
+                inner_trigger_backup(&mut conf, Some(mount_point), dry_run).await;
                 return Some(conf);
             } else {
                 error!("SECURITY ALERT: Invalid signature for local config on {:?}. The config may have been tampered with or created on another machine.", mount_point);
@@ -148,6 +153,7 @@ fn config_matches_device(conf: &DeviceConfig, vid: u16, pid: u16, uuid: &str) ->
 async fn inner_trigger_backup(
     device_config: &mut DeviceConfig,
     pre_found_mount: Option<std::path::PathBuf>,
+    dry_run: bool,
 ) {
     info!("Preparing backup for {}", device_config.name);
     // Serialize runs for the same key: a repeated udev event or a manual run
@@ -335,8 +341,11 @@ async fn inner_trigger_backup(
                 continue;
             }
 
-            // Create destination directory if it doesn't exist
-            if let Err(e) = std::fs::create_dir_all(&full_dest) {
+            // Create destination directory if it doesn't exist. A dry run must
+            // create nothing at all, so it skips this and reports the plan.
+            if dry_run {
+                debug!("Dry run: not creating {:?}", full_dest);
+            } else if let Err(e) = std::fs::create_dir_all(&full_dest) {
                 error!("Unable to create destination {:?}: {}", full_dest, e);
                 has_errors = true;
                 continue;
@@ -366,7 +375,13 @@ async fn inner_trigger_backup(
                 let pb_progress = pb.clone();
                 let tuning_for_task = tuning.clone();
                 let join = tokio::task::spawn_blocking(move || {
-                    run_engine_sync(&rule_owned, &dest, pb_progress, tuning_for_task.as_ref())
+                    run_engine_sync(
+                        &rule_owned,
+                        &dest,
+                        pb_progress,
+                        tuning_for_task.as_ref(),
+                        dry_run,
+                    )
                 })
                 .await;
                 pb.finish_and_clear();
@@ -392,7 +407,8 @@ async fn inner_trigger_backup(
                             has_errors = true;
                         } else {
                             info!("Success for {}", rule.source_path);
-                            if let Some(script) = &rule.post_backup_script {
+                            // A dry run must not have side effects: no script.
+                            if let (false, Some(script)) = (dry_run, &rule.post_backup_script) {
                                 if !run_post_backup_script(
                                     script,
                                     &rule.source_path,
@@ -445,7 +461,9 @@ async fn inner_trigger_backup(
             }
         }
 
-        if has_errors {
+        if dry_run {
+            debug!("Dry run finished: no notification sent.");
+        } else if has_errors {
             notifications::notify_backup_error(
                 &device_config.name,
                 "Some syncs failed. Check the logs.",
@@ -457,7 +475,7 @@ async fn inner_trigger_backup(
         // Global Post-backup actions for the device
         let should_unmount = device_config.backup_rules.iter().any(|r| r.unmount_after);
 
-        if should_unmount && crate::device::UNMOUNT_SUPPORTED {
+        if should_unmount && crate::device::UNMOUNT_SUPPORTED && !dry_run {
             info!("Unmounting device {:?}", usb_path);
             if !crate::device::unmount_by_mount_point(&usb_path).await {
                 error!("Failed to unmount {:?} after backup", usb_path);
@@ -598,6 +616,7 @@ fn run_engine_sync(
     dest: &Path,
     progress: ProgressBar,
     tuning: Option<&crate::tune::Tuning>,
+    dry_run: bool,
 ) -> Result<(String, u64), SyncError> {
     use crate::sync::filter::Filter;
     use crate::sync::{RetentionPolicy, SnapshotStore, SyncEngine};
@@ -621,6 +640,17 @@ fn run_engine_sync(
             Some(n) if n > 0 => RetentionPolicy::keep_last(n),
             _ => RetentionPolicy::default(),
         };
+        if dry_run {
+            return store.preview(src).map(|p| {
+                (
+                    format!(
+                        "DRY RUN: would create snapshot {} with {} file(s) ({} bytes), {} to copy ({} bytes)",
+                        p.dir_name, p.files, p.bytes, p.to_copy_files, p.to_copy
+                    ),
+                    0,
+                )
+            });
+        }
         store.create_snapshot(src, &policy).map(|r| {
             (
                 format!(
@@ -648,6 +678,27 @@ fn run_engine_sync(
         // The plan knows exactly how many bytes will land on the key, so a
         // destination that cannot hold them is refused before the first write.
         let plan = engine.plan(src, dest, rule.delete_missing)?;
+        if dry_run {
+            // Reported before the space check: a dry run must not fail on a
+            // destination it will not write to.
+            let copies = plan
+                .iter()
+                .filter(|p| p.action == crate::sync::compare::Action::Copy)
+                .count();
+            let removes = plan
+                .iter()
+                .filter(|p| p.action == crate::sync::compare::Action::Remove)
+                .count();
+            return Ok((
+                format!(
+                    "DRY RUN: would copy {} file(s) ({} bytes), remove {} entr(ies)",
+                    copies,
+                    crate::sync::compare::bytes_to_copy(&plan),
+                    removes
+                ),
+                0,
+            ));
+        }
         if let crate::sync::SpaceVerdict::Short { needed, free } =
             crate::sync::preflight::check_plan(&plan, dest)
         {
@@ -777,7 +828,7 @@ mod tests {
                 unmount_after: false,
             }],
         };
-        super::inner_trigger_backup(&mut conf, Some(usb.clone())).await;
+        super::inner_trigger_backup(&mut conf, Some(usb.clone()), false).await;
 
         let runs = std::fs::read_to_string(&counter)
             .map(|s| s.lines().count())
@@ -863,11 +914,65 @@ mod engine_e2e {
     }
 
     #[test]
+    fn dry_run_mirror_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        let dest = dir.path().join("dest");
+        let rule = BackupRule {
+            source_path: src.to_string_lossy().into_owned(),
+            destination_path: "docs".into(),
+            exclude: vec![],
+            delete_missing: false,
+            incremental: false,
+            snapshot_retention: None,
+            post_backup_script: None,
+            unmount_after: false,
+        };
+
+        let (summary, errors) =
+            run_engine_sync(&rule, &dest, ProgressBar::hidden(), None, true).unwrap();
+
+        assert_eq!(errors, 0);
+        assert!(summary.starts_with("DRY RUN"), "summary was: {}", summary);
+        assert!(
+            !dest.exists(),
+            "a dry run must not create the destination directory"
+        );
+    }
+
+    #[test]
+    fn dry_run_snapshot_creates_no_snapshot() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        let dest = dir.path().join("key");
+        let rule = BackupRule {
+            source_path: src.to_string_lossy().into_owned(),
+            destination_path: "docs".into(),
+            exclude: vec![],
+            delete_missing: false,
+            incremental: true,
+            snapshot_retention: None,
+            post_backup_script: None,
+            unmount_after: false,
+        };
+
+        let (summary, _) =
+            run_engine_sync(&rule, &dest, ProgressBar::hidden(), None, true).unwrap();
+
+        assert!(summary.starts_with("DRY RUN"), "summary was: {}", summary);
+        assert!(!dest.exists(), "a dry run must not create the store");
+    }
+
+    #[test]
     fn plain_sync_honours_local_gitignore() {
         let dir = tempdir().unwrap();
         let (rule, dst) = setup(dir.path(), false);
 
-        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None).expect("sync succeeds");
+        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None, false).expect("sync succeeds");
 
         assert_eq!(fs::read(dst.join("keep.txt")).unwrap(), b"keep");
         assert!(
@@ -882,7 +987,8 @@ mod engine_e2e {
         let dir = tempdir().unwrap();
         let (rule, dst) = setup(dir.path(), true);
 
-        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None).expect("snapshot succeeds");
+        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None, false)
+            .expect("snapshot succeeds");
 
         // The snapshot lives under dst/backups/<dir>/; the manifest names it.
         let store = SnapshotStore::new(&dst);
@@ -904,9 +1010,9 @@ mod engine_e2e {
         let (mut rule, dst) = setup(dir.path(), true);
         rule.snapshot_retention = Some(1);
 
-        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None).expect("first snapshot");
+        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None, false).expect("first snapshot");
         fs::write(dir.path().join("src/keep.txt"), b"changed").unwrap();
-        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None).expect("second snapshot");
+        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None, false).expect("second snapshot");
 
         let manifest = SnapshotStore::new(&dst).load().unwrap();
         assert_eq!(
@@ -939,8 +1045,8 @@ mod engine_e2e {
             unmount_after: false,
         };
 
-        let (summary, errors) =
-            run_engine_sync(&rule, &dst, ProgressBar::hidden(), None).expect("run completes");
+        let (summary, errors) = run_engine_sync(&rule, &dst, ProgressBar::hidden(), None, false)
+            .expect("run completes");
 
         assert_eq!(errors, 1, "summary was: {}", summary);
         assert!(dst.join("ok.txt").exists());
