@@ -52,7 +52,9 @@ use crate::sync::progress::Stats;
 use crate::sync::tree::{scan, TreeIndex};
 use chrono::{DateTime, Utc};
 use log::warn;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -246,22 +248,43 @@ impl SnapshotStore {
             .join(format!("{}.jsonl", dir_name))
     }
 
-    /// Hash every regular file of a finished snapshot and write its index.
-    fn write_index(&self, dir_name: &str, snapshot_dir: &Path) -> Result<String> {
-        let index = scan(snapshot_dir)?;
-        let mut lines = Vec::with_capacity(index.len());
-        for entry in index.iter() {
-            if entry.is_dir || entry.is_symlink {
-                continue;
-            }
-            let (hash, len) = crate::sync::digest::hash_file(&snapshot_dir.join(&entry.rel_path))
-                .map_err(|e| SyncError::io(snapshot_dir.join(&entry.rel_path), e))?;
-            lines.push(IndexLine {
-                path: entry.rel_path.to_string_lossy().replace('\\', "/"),
-                len,
-                xxh3: format!("{:016x}", hash),
-            });
-        }
+    /// Hash the files of a finished snapshot and write its index.
+    ///
+    /// The plan says what happened to each file, so this needs no rescan. A
+    /// file linked from the base snapshot shares its inode and therefore its
+    /// content: its hash is taken from the base index instead of reading the
+    /// key again, which makes an incremental snapshot of an unchanged tree do
+    /// no reads at all. Only copied files are hashed, in parallel.
+    fn write_index(
+        &self,
+        dir_name: &str,
+        snapshot_dir: &Path,
+        plan: &[PlanItem],
+        base_hashes: &HashMap<PathBuf, u64>,
+    ) -> Result<String> {
+        let mut lines: Vec<IndexLine> = plan
+            .par_iter()
+            .filter(|item| matches!(item.action, Action::Copy | Action::LinkOrCopy))
+            .map(|item| {
+                let hash = match base_hashes.get(item.rel_path.as_ref()) {
+                    Some(hash) => *hash,
+                    None => {
+                        let path = snapshot_dir.join(item.rel_path.as_ref());
+                        crate::sync::digest::hash_file(&path)
+                            .map_err(|e| SyncError::io(&path, e))?
+                            .0
+                    }
+                };
+                Ok(IndexLine {
+                    path: item.rel_path.to_string_lossy().replace('\\', "/"),
+                    len: item.meta.len,
+                    xxh3: format!("{:016x}", hash),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Stable order: the index is a text file a user may diff between
+        // snapshots, and a HashMap's order is not.
+        lines.sort_by(|a, b| a.path.cmp(&b.path));
         let json: String = lines
             .iter()
             .map(|l| serde_json::to_string(l).map(|s| s + "\n"))
@@ -275,6 +298,26 @@ impl SnapshotStore {
         fs::write(&tmp, json).map_err(|e| SyncError::io(&tmp, e))?;
         fs::rename(&tmp, &path).map_err(|e| SyncError::io(&path, e))?;
         Ok(INDEX_FILE.to_string())
+    }
+
+    /// Hashes recorded for the newest snapshot, keyed by relative path.
+    ///
+    /// Empty when there is no base snapshot or it predates indexes: the caller
+    /// then hashes every file, which is what used to happen every time.
+    fn base_hashes(&self, manifest: &SnapshotManifest) -> HashMap<PathBuf, u64> {
+        let Some(entry) = manifest.snapshots.first() else {
+            return HashMap::new();
+        };
+        match self.load_index(entry) {
+            Ok(Some(lines)) => lines
+                .into_iter()
+                .filter_map(|line| {
+                    let hash = u64::from_str_radix(&line.xxh3, 16).ok()?;
+                    Some((PathBuf::from(line.path), hash))
+                })
+                .collect(),
+            _ => HashMap::new(),
+        }
     }
 
     /// Load the index of `entry`, or `None` when it predates indexes.
@@ -361,16 +404,29 @@ impl SnapshotStore {
             .map(|e| self.backups_dir.join(&e.dir_name))
             .filter(|p| p.is_dir());
 
-        let mut src_index = scan(src_root)?;
+        // Source and base are independent trees that both only stat: walking
+        // them at the same time halves the wait on a cold cache.
+        let (src_index, base_index) = std::thread::scope(|scope| {
+            let base = scope.spawn(|| match &base_dir {
+                Some(d) => scan(d),
+                None => Ok(TreeIndex::default()),
+            });
+            let src = scan(src_root);
+            let base = base.join().unwrap_or_else(|_| {
+                Err(SyncError::io(
+                    base_dir.as_deref().unwrap_or(src_root),
+                    io::Error::other("base scan panicked"),
+                ))
+            });
+            (src, base)
+        });
+        let mut src_index = src_index?;
+        let base_index = base_index?;
         // Drop excluded entries (the rule's --exclude patterns and .gitignore)
         // so a snapshot mirrors what a filtered rsync incremental would copy.
         // Filtering the index -- not the plan -- keeps the manifest's
         // files/bytes counts below describing the snapshot's real content.
         src_index.retain(|meta| !self.filter.is_excluded_deep(&meta.rel_path, meta.is_dir));
-        let base_index = match &base_dir {
-            Some(d) => scan(d)?,
-            None => TreeIndex::default(),
-        };
 
         let now = Utc::now();
         let dir_name = self.unique_dir_name(&manifest, now);
@@ -465,8 +521,10 @@ impl SnapshotStore {
         }
 
         // Hash what landed on the key: the index is what `usbackup verify`
-        // re-reads later, and what makes bit rot visible.
-        let index = match self.write_index(&dir_name, &new_dir) {
+        // re-reads later, and what makes bit rot visible. Linked files inherit
+        // the base index's hash, so this is mostly free for an unchanged tree.
+        let base_hashes = self.base_hashes(&manifest);
+        let index = match self.write_index(&dir_name, &new_dir, &plan, &base_hashes) {
             Ok(name) => Some(name),
             Err(e) => {
                 if let Err(rm) = fs::remove_dir_all(&new_dir) {
@@ -706,6 +764,44 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("docs/a.txt", root.join("docs/link"))?;
         Ok(())
+    }
+
+    #[test]
+    fn linked_files_inherit_the_base_hash_instead_of_being_reread() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path());
+        store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+
+        // Replace the base index's hashes with a sentinel. A second snapshot
+        // that re-read the key would write the real hashes back; one that
+        // reuses the base index leaves the sentinel in place.
+        let manifest = store.load().unwrap();
+        let base = &manifest.snapshots[0];
+        let path = store.index_path(&base.dir_name);
+        let sentinel = "0000000000000abc";
+        let patched: String = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut line: IndexLine = serde_json::from_str(line).unwrap();
+                line.xxh3 = sentinel.to_string();
+                serde_json::to_string(&line).unwrap() + "\n"
+            })
+            .collect();
+        fs::write(&path, patched).unwrap();
+
+        store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+
+        let manifest = store.load().unwrap();
+        let second = store.load_index(&manifest.snapshots[0]).unwrap().unwrap();
+        assert!(!second.is_empty());
+        assert!(second.iter().all(|line| line.xxh3 == sentinel));
     }
 
     #[test]

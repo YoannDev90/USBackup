@@ -104,19 +104,37 @@ pub fn xxh3_bytes(data: &[u8]) -> u64 {
     xxh3_64(data)
 }
 
+thread_local! {
+    /// Reused across calls: hashing thousands of small files would otherwise
+    /// allocate and free 1 MiB per file, which costs more than the read.
+    static HASH_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Hash a file's whole contents, returning the xxh3 and the byte count.
 ///
 /// This reads the file once with a 1 MiB buffer. It never touches the
 /// destination — hashing is always a source-side (local disk) operation.
 pub fn hash_file(path: &Path) -> std::io::Result<(u64, u64)> {
+    HASH_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < HASH_BUF {
+            buf.resize(HASH_BUF, 0);
+        }
+        hash_file_with(path, &mut buf)
+    })
+}
+
+/// [`hash_file`] with a caller-provided buffer, for a caller that already owns
+/// one (the copy path hashes from the buffers it just read).
+pub fn hash_file_with(path: &Path, buf: &mut [u8]) -> std::io::Result<(u64, u64)> {
     let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(HASH_BUF, file);
+    let mut reader = BufReader::with_capacity(buf.len(), file);
     let mut hasher = Xxh3::new();
-    let mut buf = vec![0u8; HASH_BUF];
     let mut total: u64 = 0;
 
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = reader.read(buf)?;
         if n == 0 {
             break;
         }
