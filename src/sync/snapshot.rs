@@ -51,6 +51,7 @@ use crate::sync::filter::Filter;
 use crate::sync::progress::Stats;
 use crate::sync::tree::{scan, TreeIndex};
 use chrono::{DateTime, Utc};
+use log::warn;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -271,8 +272,11 @@ impl SnapshotStore {
         .with_params(self.engine_params);
         let stats = engine.execute(src_root, &new_dir, &plan)?;
         if stats.errors > 0 {
-            // Surface a partial failure so callers can report it, but the
-            // snapshot that WAS written stays recorded below.
+            // The snapshot is incomplete: never record it as the base for a
+            // later run, and do not leave an untracked directory behind.
+            if let Err(e) = fs::remove_dir_all(&new_dir) {
+                warn!("Failed to remove partial snapshot {:?}: {}", new_dir, e);
+            }
             return Err(SyncError::PartialFailure {
                 count: stats.errors as usize,
             });
@@ -712,5 +716,33 @@ mod tests {
         assert!(plan2.iter().any(|p| p.action == Action::CreateDir));
         #[cfg(unix)]
         assert!(plan2.iter().any(|p| p.action == Action::Symlink));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_failure_leaves_no_orphan_snapshot_dir() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let root = dir.path().join("root");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("ok.txt"), b"ok").unwrap();
+        // A socket cannot be opened for reading, so the copy fails once.
+        let _sock = std::os::unix::net::UnixListener::bind(src.join("bad.sock")).unwrap();
+
+        let store = SnapshotStore::new(&root);
+        let err = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap_err();
+
+        assert!(
+            matches!(err, SyncError::PartialFailure { count: 1 }),
+            "unexpected error: {:?}",
+            err
+        );
+        assert_eq!(store.load().unwrap().snapshots.len(), 0);
+        let leftovers = fs::read_dir(&store.backups_dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0, "partial snapshot directory must be removed");
     }
 }
