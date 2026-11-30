@@ -63,6 +63,10 @@ pub const MANIFEST_DIR: &str = crate::sync::engine::SNAPSHOT_MANIFEST_DIR;
 pub const MANIFEST_FILE: &str = "snapshots.json";
 /// Directory (under the backup root) that holds snapshot subdirectories.
 pub const BACKUPS_DIR: &str = crate::sync::engine::SNAPSHOT_BACKUPS_DIR;
+/// Directory (under the manifest directory) that holds per-snapshot indexes.
+pub const INDEX_DIR: &str = "indexes";
+/// File name of one snapshot's index, inside [`INDEX_DIR`].
+pub const INDEX_FILE: &str = "index.jsonl";
 
 /// The manifest: every snapshot, **newest first**.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -84,6 +88,24 @@ pub struct SnapshotEntry {
     pub files: u64,
     /// Total bytes of regular-file data the snapshot represents.
     pub bytes: u64,
+    /// Name of this snapshot's index file inside [`INDEX_DIR`]. `None` for
+    /// snapshots created before indexes existed: they still load and prune.
+    #[serde(default)]
+    pub index: Option<String>,
+}
+
+/// One line of a snapshot index: a file, its length and its xxh3 hash.
+///
+/// xxh3 detects corruption (bit rot, a truncated copy). It is not a signature:
+/// authenticity of the rules is the signed config's job.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct IndexLine {
+    /// Path relative to the snapshot root, `/`-separated.
+    pub path: String,
+    /// Length in bytes.
+    pub len: u64,
+    /// xxh3 of the content, lowercase hex.
+    pub xxh3: String,
 }
 
 /// Retention rules. A snapshot is **kept** if it satisfies *any* configured
@@ -203,6 +225,62 @@ impl SnapshotStore {
     /// Alias for [`SnapshotStore::with_params`].
     pub fn with_engine_params(self, params: crate::sync::engine::EngineParams) -> Self {
         self.with_params(params)
+    }
+
+    /// Where the index of snapshot `dir_name` lives.
+    pub fn index_path(&self, dir_name: &str) -> PathBuf {
+        self.manifest_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(INDEX_DIR)
+            .join(format!("{}.jsonl", dir_name))
+    }
+
+    /// Hash every regular file of a finished snapshot and write its index.
+    fn write_index(&self, dir_name: &str, snapshot_dir: &Path) -> Result<String> {
+        let index = scan(snapshot_dir)?;
+        let mut lines = Vec::with_capacity(index.len());
+        for entry in index.iter() {
+            if entry.is_dir || entry.is_symlink {
+                continue;
+            }
+            let (hash, len) = crate::sync::digest::hash_file(&snapshot_dir.join(&entry.rel_path))
+                .map_err(|e| SyncError::io(snapshot_dir.join(&entry.rel_path), e))?;
+            lines.push(IndexLine {
+                path: entry.rel_path.to_string_lossy().replace('\\', "/"),
+                len,
+                xxh3: format!("{:016x}", hash),
+            });
+        }
+        let json: String = lines
+            .iter()
+            .map(|l| serde_json::to_string(l).map(|s| s + "\n"))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| SyncError::io(&self.manifest_path, io::Error::other(e)))?;
+        let path = self.index_path(dir_name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| SyncError::io(parent, e))?;
+        }
+        let tmp = path.with_extension("jsonl.tmp");
+        fs::write(&tmp, json).map_err(|e| SyncError::io(&tmp, e))?;
+        fs::rename(&tmp, &path).map_err(|e| SyncError::io(&path, e))?;
+        Ok(INDEX_FILE.to_string())
+    }
+
+    /// Load the index of `entry`, or `None` when it predates indexes.
+    pub fn load_index(&self, entry: &SnapshotEntry) -> Result<Option<Vec<IndexLine>>> {
+        if entry.index.is_none() {
+            return Ok(None);
+        }
+        let path = self.index_path(&entry.dir_name);
+        let text = fs::read_to_string(&path).map_err(|e| SyncError::io(&path, e))?;
+        let mut lines = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            lines.push(serde_json::from_str(line).map_err(|e| {
+                SyncError::io(&path, io::Error::new(io::ErrorKind::InvalidData, e))
+            })?);
+        }
+        Ok(Some(lines))
     }
 
     /// Read the manifest; a missing file is a fresh, empty manifest.
@@ -375,6 +453,18 @@ impl SnapshotStore {
             });
         }
 
+        // Hash what landed on the key: the index is what `usbackup verify`
+        // re-reads later, and what makes bit rot visible.
+        let index = match self.write_index(&dir_name, &new_dir) {
+            Ok(name) => Some(name),
+            Err(e) => {
+                if let Err(rm) = fs::remove_dir_all(&new_dir) {
+                    warn!("Failed to remove unindexed snapshot {:?}: {}", new_dir, rm);
+                }
+                return Err(e);
+            }
+        };
+
         // Record the new snapshot: total files/bytes describe the snapshot's
         // content (independent of how much was linked vs copied this run).
         let entry = SnapshotEntry {
@@ -386,6 +476,7 @@ impl SnapshotStore {
                 .filter(|e| !e.is_dir && !e.is_symlink)
                 .map(|e| e.len)
                 .sum(),
+            index,
         };
         manifest.snapshots.insert(0, entry);
         // Durably record the new snapshot before retention touches anything, so
@@ -451,7 +542,15 @@ impl SnapshotStore {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {} // already gone
                 Err(e) => return Err(SyncError::io(&dir, e)),       // entry stays: dir still exists
             }
-            removed.push(manifest.snapshots.remove(i).dir_name);
+            let gone = manifest.snapshots.remove(i);
+            // The index is metadata for a directory that no longer exists.
+            let index = self.index_path(&gone.dir_name);
+            match fs::remove_file(&index) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => warn!("Failed to remove index {:?}: {}", index, e),
+            }
+            removed.push(gone.dir_name);
         }
         Ok(removed)
     }
@@ -487,6 +586,67 @@ pub fn build_snapshot_plan(src_index: &TreeIndex, base_index: &TreeIndex) -> Vec
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn snapshot_writes_an_index_with_one_line_per_file() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path());
+
+        store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+
+        let manifest = store.load().unwrap();
+        let entry = &manifest.snapshots[0];
+        assert_eq!(entry.index.as_deref(), Some(INDEX_FILE));
+        let lines = store.load_index(entry).unwrap().expect("index written");
+        assert_eq!(lines.len(), 3, "three regular files were seeded");
+
+        let a = lines
+            .iter()
+            .find(|l| l.path == "docs/a.txt")
+            .expect("docs/a.txt indexed");
+        let (hash, len) = crate::sync::digest::hash_file(&src.join("docs/a.txt")).unwrap();
+        assert_eq!(a.len, len);
+        assert_eq!(a.xxh3, format!("{:016x}", hash));
+    }
+
+    #[test]
+    fn pruned_snapshot_takes_its_index_with_it() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path());
+
+        let first = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+        assert!(store.index_path(&first.dir_name).exists());
+        store
+            .create_snapshot(&src, &RetentionPolicy::keep_last(1))
+            .unwrap();
+
+        assert!(!store.index_path(&first.dir_name).exists());
+        assert_eq!(store.load().unwrap().snapshots.len(), 1);
+    }
+
+    #[test]
+    fn legacy_manifest_without_index_still_loads() {
+        let dir = tempdir().unwrap();
+        let store = SnapshotStore::new(dir.path());
+        fs::create_dir_all(store.manifest_path.parent().unwrap()).unwrap();
+        fs::write(
+            &store.manifest_path,
+            r#"{"snapshots":[{"dir_name":"2026-01-01_00-00-00","created_at":"2026-01-01T00:00:00Z","files":3,"bytes":42}]}"#,
+        )
+        .unwrap();
+
+        let manifest = store.load().unwrap();
+        assert_eq!(manifest.snapshots[0].index, None);
+        assert!(store.load_index(&manifest.snapshots[0]).unwrap().is_none());
+    }
 
     #[test]
     fn preview_reports_counts_and_creates_nothing() {
@@ -805,6 +965,7 @@ mod tests {
                 created_at: Utc::now(),
                 files: 3,
                 bytes: 10,
+                index: None,
             }],
         };
         store.save(&manifest).unwrap();

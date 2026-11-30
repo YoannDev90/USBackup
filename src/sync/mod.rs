@@ -45,7 +45,7 @@ pub use compare::{compare, Action, PlanItem};
 pub use compress::{compress, decompress, Compression};
 pub use copy::{copy_file_atomic, is_temp_file};
 pub use delta::{DeltaPolicy, DeltaScript};
-pub use digest::{file_digest, FileDigest};
+pub use digest::{file_digest, hash_file, FileDigest};
 pub use durability::{Durability, FlushJournal};
 pub use engine::{EngineParams, SyncEngine, WorkClass};
 pub use error::{Result, SyncError};
@@ -55,7 +55,7 @@ pub use pipeline::copy_file_pipelined;
 pub use preflight::{check_plan, SpaceVerdict};
 pub use progress::{Progress, Stats};
 pub use snapshot::{
-    RetentionPolicy, SnapshotEntry, SnapshotManifest, SnapshotPreview, SnapshotReport,
+    IndexLine, RetentionPolicy, SnapshotEntry, SnapshotManifest, SnapshotPreview, SnapshotReport,
     SnapshotStore,
 };
 pub use sparse::{copy_sparse, is_sparse};
