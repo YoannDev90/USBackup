@@ -5,6 +5,7 @@ mod device;
 mod handler;
 mod models;
 mod notifications;
+mod run_lock;
 mod service;
 mod storage;
 mod sync;

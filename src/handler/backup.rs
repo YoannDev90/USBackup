@@ -158,6 +158,31 @@ async fn inner_trigger_backup(
         .unwrap_or_else(|| device_config.name.clone());
     let _backup_guard = crate::backup_lock::lock(&lock_key).await;
 
+    // A second *process* (daemon + cron `--once`) would otherwise write and
+    // prune the same destination concurrently. Advisory locks die with the
+    // process, so a killed run never leaves the key blocked.
+    let _run_guard = match crate::run_lock::try_acquire(&lock_key) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            warn!(
+                "Another USBackup process is already backing up {}; skipping this run.",
+                lock_key
+            );
+            notifications::send_notification(
+                "USBackup",
+                "A backup for this key is already running; this trigger was skipped.",
+            );
+            return;
+        }
+        Err(e) => {
+            warn!(
+                "Could not create the run lock ({}); continuing without cross-process protection.",
+                e
+            );
+            None
+        }
+    };
+
     if device_config.backup_rules.is_empty() {
         warn!(
             "Device '{}' has ZERO backup rules — nothing will be synced. \
@@ -454,7 +479,7 @@ async fn inner_trigger_backup(
 /// Turn a device name into a safe file stem: only ASCII alphanumerics, `.`,
 /// `_` and `-`. A name from a malicious key (`../../.bashrc`) must not escape
 /// the log directory.
-fn sanitize_log_name(name: &str) -> String {
+pub(crate) fn sanitize_log_name(name: &str) -> String {
     let mut out: String = name
         .chars()
         .map(|c| {
