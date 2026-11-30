@@ -231,6 +231,11 @@ pub fn canonical_form(config: &DeviceConfig) -> String {
         out.push_str(&format!("exclude={}\n", rule.exclude.join("\u{1f}")));
         out.push_str(&format!("delete_missing={}\n", rule.delete_missing));
         out.push_str(&format!("incremental={}\n", rule.incremental));
+        // Appended only when set: configs without retention keep the exact
+        // legacy payload, so existing signatures stay valid.
+        if let Some(keep) = rule.snapshot_retention {
+            out.push_str(&format!("snapshot_retention={}\n", keep));
+        }
         out.push_str(&format!("unmount_after={}\n", rule.unmount_after));
         out.push_str(&format!(
             "post_backup_script={}\n",
@@ -327,6 +332,7 @@ mod tests {
                 exclude: vec!["*.tmp".into(), "cache/".into()],
                 delete_missing: true,
                 incremental: true,
+                snapshot_retention: None,
                 post_backup_script: Some("notify-send done".into()),
                 unmount_after: true,
             }],
@@ -427,6 +433,20 @@ mod tests {
         let back: Wrapper = toml::from_str(&s).unwrap();
         assert_eq!(back.pending[0].uuid, "X");
         assert_eq!(back.pending[0].vendor_id, 1);
+    }
+
+    #[test]
+    fn canonical_form_covers_snapshot_retention() {
+        let mut a = sample_config();
+        a.backup_rules[0].snapshot_retention = Some(5);
+        let mut b = sample_config();
+        b.backup_rules[0].snapshot_retention = Some(9);
+
+        assert_ne!(canonical_form(&a), canonical_form(&b));
+        assert!(
+            !canonical_form(&sample_config()).contains("snapshot_retention"),
+            "unset retention must keep the legacy payload so old signatures verify"
+        );
     }
 
     #[test]

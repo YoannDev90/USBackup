@@ -212,6 +212,16 @@ pub async fn run_wizard(
         .default(false)
         .interact()?;
 
+    let snapshot_retention = if incremental {
+        let keep: String = Input::new()
+            .with_prompt("How many snapshots to keep (0 = keep all)")
+            .default("10".into())
+            .interact_text()?;
+        keep.trim().parse::<usize>().ok().filter(|n| *n > 0)
+    } else {
+        None
+    };
+
     let unmount_after = Confirm::new()
         .with_prompt("Automatically unmount the key after backup?")
         .default(true)
@@ -243,6 +253,7 @@ pub async fn run_wizard(
             exclude: exclusions.clone(),
             delete_missing,
             incremental,
+            snapshot_retention,
             post_backup_script: post_backup_script.clone(),
             unmount_after,
         });

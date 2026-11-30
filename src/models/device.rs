@@ -16,6 +16,9 @@ pub struct BackupRule {
     pub delete_missing: bool,
     #[serde(default)]
     pub incremental: bool,
+    /// Incremental rules only: keep the N newest snapshots (`None` = keep all).
+    #[serde(default)]
+    pub snapshot_retention: Option<usize>,
     #[serde(default)]
     pub post_backup_script: Option<String>,
     #[serde(default)]

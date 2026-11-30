@@ -524,8 +524,12 @@ fn run_engine_sync(
         if let Some(t) = tuning {
             store = store.with_params(t.into());
         }
+        let policy = match rule.snapshot_retention {
+            Some(n) if n > 0 => RetentionPolicy::keep_last(n),
+            _ => RetentionPolicy::default(),
+        };
         store
-            .create_snapshot(src, &RetentionPolicy::default())
+            .create_snapshot(src, &policy)
             .map(|r| {
                 (
                     format!(
@@ -649,6 +653,7 @@ mod tests {
                 exclude: vec![],
                 delete_missing: true,
                 incremental: false,
+                snapshot_retention: None,
                 post_backup_script: Some(format!("echo x >> {}", counter.display())),
                 unmount_after: false,
             }],
@@ -713,6 +718,7 @@ mod engine_e2e {
             exclude: vec![],
             delete_missing: true,
             incremental,
+            snapshot_retention: None,
             post_backup_script: None,
             unmount_after: false,
         };
@@ -755,6 +761,24 @@ mod engine_e2e {
         assert!(!snap.join("dist/out.js").exists());
     }
 
+    #[test]
+    fn snapshot_retention_is_applied() {
+        let dir = tempdir().unwrap();
+        let (mut rule, dst) = setup(dir.path(), true);
+        rule.snapshot_retention = Some(1);
+
+        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None).expect("first snapshot");
+        fs::write(dir.path().join("src/keep.txt"), b"changed").unwrap();
+        run_engine_sync(&rule, &dst, ProgressBar::hidden(), None).expect("second snapshot");
+
+        let manifest = SnapshotStore::new(&dst).load().unwrap();
+        assert_eq!(
+            manifest.snapshots.len(),
+            1,
+            "keep_last(1) must prune the older snapshot"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn plain_sync_reports_per_file_errors() {
@@ -773,6 +797,7 @@ mod engine_e2e {
             exclude: vec![],
             delete_missing: false,
             incremental: false,
+            snapshot_retention: None,
             post_backup_script: None,
             unmount_after: false,
         };
