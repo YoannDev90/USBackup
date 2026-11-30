@@ -22,6 +22,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Each path is indexed once** — the scan index shares one `Arc<Path>` between
   its key and its entry instead of keeping two copies, and plan items clone a
   refcount instead of the string.
+- **Snapshots no longer re-read what they already hashed** — a file linked from
+  the previous snapshot shares its inode, so its hash is taken from that
+  snapshot's index instead of reading the key again; only copied files are
+  hashed, in parallel, and the source and base trees are scanned concurrently.
+  Ten thousand unchanged files went from 654 ms to 266 ms on the development
+  container, and the index is now written in path order so two snapshots can
+  be diffed.
+- **Exclusions are decided once per directory** — the plan asks the filter about
+  every entry and every ancestor, so the answer is memoised per directory, and
+  a filter with no pattern short-circuits before touching the glob engine. An
+  unchanged re-run went from 97 ms to 91 ms, and the same re-run with three
+  patterns from 98 ms to 90 ms (development container).
+- **Path hashing uses FxHash** — the in-memory indexes hash paths this process
+  just read from the disk, where SipHash's collision resistance buys nothing;
+  a 10k-file scan is 4% faster.
+- **Progress is throttled to one callback per 100 ms** — the CLI formatted a
+  message and took the progress bar's lock after every file; the first item and
+  the final totals are always reported.
+- **One stat less per copied file** — on Unix the permission bits are set
+  straight from the source mode instead of reading the destination's first.
 - **The native sync engine is the only backend** — `rsync` is no longer
   required or invoked; the `sync-engine` cargo feature is an accepted no-op
   so existing build scripts keep working. Incremental snapshots now use

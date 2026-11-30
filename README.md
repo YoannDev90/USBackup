@@ -200,7 +200,12 @@ measured on local NVMe under Linux:
 | Cold backup, 10 000 files | ~63 ms |
 | Cold backup, 100 000 files | ~640 ms (≈156 k files/s) |
 | No-op verify, 100 000 files | ~512 ms |
-| Incremental snapshot, 10 000 hard links | ~64 ms |
+| Incremental snapshot, 10 000 hard links | ~64 ms, now mostly plan time (hashes are reused, not re-read) |
+
+An unchanged re-run and an incremental snapshot used to pay for work they did
+not need: an incremental snapshot re-hashed every file of the new tree instead
+of reusing the hashes of the previous one (-60%), and the plan asked the
+exclusion filter about every ancestor of every entry (-7%).
 
 The default pool sizes (metadata concurrency 8, bulk concurrency 2, 1 MiB
 bulk threshold) were selected from sweeps in that harness. USB-key thresholds
