@@ -56,8 +56,10 @@ systemctl --user status usbackup.service
   by VID/PID of the triggering device *and* filesystem UUID; the key is
   mounted with `udisksctl` and unmounted through the resolved `/dev/...`
   block device node.
-- **Incremental snapshots** — fully supported (hard-link versioning with a
-  `latest` symlink).
+- **Incremental snapshots** — fully supported: hard-link versioning driven by
+  a manifest of snapshots. On a key formatted FAT32 or exFAT there are no hard
+  links, so unchanged files stay where they are and the snapshot's index
+  points at them; reading such a snapshot needs `usbackup`.
 - **Service sandbox** — the systemd user unit runs with `NoNewPrivileges`,
   `PrivateTmp`, `ProtectSystem=full`, kernel tunables/modules/control groups
   and the clock protected, `RestrictSUIDSGID`, `RestrictNamespaces`,

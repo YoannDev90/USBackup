@@ -40,7 +40,8 @@ access keep working; stdout/stderr go to `~/Library/Logs/usbackup.log`.
   `diskutil list -plist external physical` (with a per-disk fallback when
   a volume has no UUID) and the USB vendor/product ids from
   `system_profiler SPUSBDataType`; volumes auto-mount under `/Volumes`.
-- **Incremental snapshots** — fully supported (APFS hard links).
+- **Incremental snapshots** — fully supported (APFS hard links; on an exFAT or
+  FAT32 key unchanged files are pointed at instead of written again).
 - **Verify / restore** — `usbackup verify` and `usbackup restore` work
   offline against a mounted key and only read it; restore writes to a local
   folder, never to the key.

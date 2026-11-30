@@ -34,12 +34,14 @@ notifications and `%APPDATA%` access keep working.
 - **Discovery & mounting** — devices come from WMI (`Win32_DiskDrive`
   joined to `Win32_LogicalDisk` by volume serial); Windows mounts
   removable drives itself, so there is no `udisksctl` step.
-- **Incremental snapshots** — supported on NTFS (same-volume hard links).
+- **Incremental snapshots** — supported on NTFS (same-volume hard links). If
+  the key is formatted exFAT/FAT32 there are no hard links: an unchanged file
+  is not written again, the snapshot's index points at the snapshot that owns
+  the bytes. Nothing is lost, but reading such a snapshot goes through
+  `usbackup restore` rather than the file explorer alone.
 - **Verify / restore** — `usbackup verify` and `usbackup restore` work
   offline against a mounted key and only read it; restore writes to a local
   folder, never to the key.
-  If the key is formatted exFAT/FAT32, links fail and the engine falls back
-  to copying, which still produces a correct snapshot at more disk cost.
 - **SmartScreen** — release `.exe` files are not code-signed yet;
   SmartScreen may prompt on first launch ("More info" → "Run anyway").
 
