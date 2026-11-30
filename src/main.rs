@@ -17,6 +17,7 @@ mod storage;
 mod sync;
 mod tui_lock;
 mod tune;
+mod update;
 
 use crate::storage::{load_config, PendingDevice};
 use log::{debug, error, info, warn};
@@ -46,6 +47,8 @@ Commands (default = daemon):
   --dry-run                 Plan the run and report what would change; write
                             nothing (combine with --once or the daemon)
   --install-service         Install and enable the background service
+  --update                  Download the latest release and replace this
+                            binary (checks its SHA256 first)
   --help, -h                Show this help
   --version, -V             Show version
 
@@ -57,6 +60,10 @@ Log verbosity flags (combinable with any command):
   -q,  --quiet              warn   — warnings and errors only
   RUST_LOG=<filter>         overrides the flags above
                                    (e.g. RUST_LOG=usbackup::handler=debug)
+
+Update flags:
+  --force                   With --update: reinstall even when the running
+                            build is already the latest release
 
 Smart probe flags (combinable with any command):
   --smart                   Probe target key before backup and tune engine
@@ -606,6 +613,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut verbosity = 0u8; // 0=info, 1=debug, 2=trace
     let mut quiet = false;
     let mut dry_run = false;
+    let mut force = false;
     let mut rest: Vec<String> = Vec::new();
     for arg in &args {
         match arg.as_str() {
@@ -618,6 +626,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 crate::tune::set_reprobe(true);
             }
             "--dry-run" => dry_run = true,
+            "--force" => force = true,
             other => rest.push(other.to_string()),
         }
     }
@@ -654,6 +663,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
         Some("--install-service") => service::install(),
+        Some("--update") => update::run(force),
         Some("approve") => cmd_approve(&rest[1..]).await,
         Some("verify") => cmd_verify(&rest[1..]).await,
         Some("restore") => cmd_restore(&rest[1..]).await,

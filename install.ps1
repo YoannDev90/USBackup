@@ -10,7 +10,7 @@
 #   -Prefix DIR      Install directory (default: %LOCALAPPDATA%\Programs\USBackup)
 #   -Version X.Y.Z   Install a specific version instead of latest
 #   -NoService       Skip the scheduled-task prompt
-#   -Force           Overwrite an existing binary without asking
+#   -Force           Reinstall even when the same version is already installed
 #   -Help            Show this help
 
 [CmdletBinding()]
@@ -122,17 +122,23 @@ try {
     New-Item -ItemType Directory -Path $Prefix -Force | Out-Null
     $Dest = Join-Path $Prefix $BinName
 
-    if ((Test-Path $Dest) -and -not $Force) {
-        if (-not [Console]::IsInputRedirected) {
-            $ans = Read-Host "$Dest already exists. Overwrite? [y/N]"
-            if ($ans -notmatch '^[Yy]') { Die 'Aborted.' }
-        } else {
-            Die "$Dest exists. Re-run with -Force to overwrite."
+    # Updating is the common case, so it needs no flag: only a reinstall of
+    # the very same version needs -Force.
+    $skipInstall = $false
+    if (Test-Path $Dest) {
+        $installedVersion = (& $Dest --version 2>$null | Select-Object -Last 1) -replace '^\S+\s+', ''
+        if ($installedVersion -eq $resolved -and -not $Force) {
+            Info "Already up to date ($resolved) at $Dest (-Force reinstalls)."
+            $skipInstall = $true
+        } elseif ($installedVersion) {
+            Info "Updating $installedVersion -> $resolved"
         }
     }
 
-    Copy-Item -Path $Downloaded -Destination $Dest -Force
-    Info "Installed to $Dest"
+    if (-not $skipInstall) {
+        Copy-Item -Path $Downloaded -Destination $Dest -Force
+        Info "Installed to $Dest"
+    }
 
     # PATH hint
     $pathDirs = $env:PATH -split [System.IO.Path]::PathSeparator

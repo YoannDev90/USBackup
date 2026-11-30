@@ -640,13 +640,30 @@ pub(crate) fn run_engine_sync(
     let filter = filter_builder.build();
 
     let src = Path::new(&rule.source_path);
+    // The bar is shared by both branches; `percent()` falls back to the file
+    // ratio when a snapshot only links files and transfers no bytes.
+    let bar = {
+        let label = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| src.display().to_string());
+        let progress = progress.clone();
+        std::sync::Arc::new(move |p: &crate::sync::Progress| {
+            progress.set_position(p.percent());
+            progress.set_message(format!(
+                "{} · {} / {} files",
+                label, p.files_done, p.files_total
+            ));
+        })
+    };
     if rule.incremental {
         // The filter must reach the store: without it an incremental backup
         // would ignore --exclude/.gitignore, while rsync's --link-dest path
         // honours them. This keeps the two paths' exclusions in parity.
         let mut store = SnapshotStore::new(dest)
             .with_filter(filter)
-            .with_durability(rule.durability);
+            .with_durability(rule.durability)
+            .with_progress(bar);
         if let Some(t) = tuning {
             store = store.with_params(t.into());
         }
@@ -681,10 +698,7 @@ pub(crate) fn run_engine_sync(
     } else {
         let mut engine = SyncEngine {
             exclude: filter,
-            progress: Some(Box::new(move |p| {
-                progress.set_position(p.bytes_done.saturating_mul(100) / p.bytes_total.max(1));
-                progress.set_message(format!("{} / {} files", p.files_done, p.files_total));
-            })),
+            progress: Some(Box::new(move |p| bar(p))),
             ..SyncEngine::default()
         };
         engine = engine.with_durability(rule.durability);

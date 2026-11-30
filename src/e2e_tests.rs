@@ -180,3 +180,22 @@ fn a_failing_rule_never_pretends_to_succeed() {
         "the destination file must not be replaced"
     );
 }
+
+/// The CLI's bar is driven from `run_engine_sync`, and the snapshot branch
+/// used to pass no callback at all: the bar sat at 0 % for the whole run.
+#[test]
+fn the_progress_bar_reaches_the_end_for_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("docs")).unwrap();
+    for i in 0..8 {
+        fs::write(src.join(format!("docs/f{i}.bin")), vec![b'x'; 64 * 1024]).unwrap();
+    }
+    let key = dir.path().join("key");
+
+    let pb = ProgressBar::new(100);
+    let snapshot_rule = rule(&src, "snap", true, false, &[]);
+    run_engine_sync(&snapshot_rule, &key, pb.clone(), None, false).expect("snapshot run");
+
+    assert_eq!(pb.position(), 100, "the bar must reach 100 % at the end");
+}

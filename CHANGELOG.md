@@ -5,6 +5,32 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-11-30
+
+### Added
+
+- **`usbackup --update`** — asks GitHub for the latest release, downloads the
+  asset for this platform, checks it against the release's `SHA256SUMS`, and
+  swaps the running binary in place. The old binary is moved aside first, so a
+  failed install leaves a working `usbackup` behind. `--force` reinstalls the
+  same version. `install.sh` and `install.ps1` do the same job for a machine
+  that has no binary yet.
+
+### Changed
+
+- **Re-running the installer updates, with no flag** — `install.sh` (and
+  `install.ps1`) now read the installed version and replace an older build
+  directly; the same version is reported as up to date instead of failing with
+  "exists, re-run with --force". `--force` keeps meaning "reinstall anyway".
+
+### Fixed
+
+- **The progress bar moves during a snapshot** — incremental runs passed no
+  progress callback to the engine, so the bar sat at 0 % for the whole copy
+  and the run looked hung. It now reports copied files and bytes like the
+  mirror path, and `percent()` is used on both paths so a run that only links
+  files (no bytes to transfer) still advances.
+
 ## [2.0.1] — 2026-11-30
 
 ### Fixed
@@ -355,7 +381,8 @@ correctness, security hardening, headless operation, and a proper CLI.
 - Interactive device whitelisting wizard.
 - Post-backup actions (script / unmount).
 
-[Unreleased]: https://github.com/YoannDev90/USBackup/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/YoannDev90/USBackup/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/YoannDev90/USBackup/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/YoannDev90/USBackup/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/YoannDev90/USBackup/compare/v1.0.0...v2.0.0
 [0.1.0]: https://github.com/YoannDev90/USBackup/compare/v0.0.2...v0.1.0

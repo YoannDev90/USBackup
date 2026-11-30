@@ -71,6 +71,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Directory (under the backup root) that holds the manifest.
 pub const MANIFEST_DIR: &str = crate::sync::engine::SNAPSHOT_MANIFEST_DIR;
@@ -255,6 +256,20 @@ pub struct SnapshotStore {
     /// Whether the volume can hard-link. `None` probes once on first use;
     /// tests pin it to exercise both layouts.
     hard_links: Option<bool>,
+    /// Progress sink for the copy phase, shared with the inner engine.
+    progress: Option<Sink>,
+}
+
+/// A progress callback that can be cloned into the inner engine. `Arc` keeps
+/// [`SnapshotStore`] cloneable; the manual `Debug` keeps its derive working,
+/// since a closure is not `Debug`.
+#[derive(Clone)]
+struct Sink(Arc<dyn Fn(&crate::sync::Progress) + Send + Sync>);
+
+impl std::fmt::Debug for Sink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sink(..)")
+    }
 }
 
 impl SnapshotStore {
@@ -270,7 +285,18 @@ impl SnapshotStore {
             durability: crate::sync::Durability::default(),
             free_bytes_fn: crate::tune::free_bytes,
             hard_links: None,
+            progress: None,
         }
+    }
+
+    /// Report copy progress to `sink` (the CLI's progress bar). The scan and
+    /// the index pass are not reported: only the copy moves bytes.
+    pub fn with_progress(
+        mut self,
+        sink: Arc<dyn Fn(&crate::sync::Progress) + Send + Sync>,
+    ) -> Self {
+        self.progress = Some(Sink(sink));
+        self
     }
 
     /// Force the link capability instead of probing the volume (tests, and a
@@ -691,12 +717,16 @@ impl SnapshotStore {
             });
         }
 
-        let engine = SyncEngine {
+        let mut engine = SyncEngine {
             base_root: base_dir,
             durability: self.durability,
             ..SyncEngine::default()
         }
         .with_params(self.engine_params);
+        if let Some(sink) = &self.progress {
+            let sink = Arc::clone(&sink.0);
+            engine.progress = Some(Box::new(move |p| sink(p)));
+        }
         let stats = engine.execute(src_root, &new_dir, &plan)?;
         if stats.errors > 0 {
             // The snapshot is incomplete: never record it as the base for a
@@ -966,6 +996,32 @@ pub fn build_snapshot_plan(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_snapshot_reports_copy_progress() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+
+        let seen: Arc<std::sync::Mutex<Vec<crate::sync::Progress>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let store = SnapshotStore::new(dir.path())
+            .with_progress(Arc::new(move |p: &crate::sync::Progress| {
+                sink.lock().unwrap().push(p.clone());
+            }));
+        store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "the copy phase must report progress");
+        let last = seen.last().unwrap();
+        // Three files plus the symlink on unix, three files on Windows.
+        assert!(last.files_total >= 3, "{:?}", last);
+        assert_eq!(last.files_done, last.files_total, "the run completes");
+        assert_eq!(last.percent(), 100);
+    }
 
     #[test]
     fn snapshot_writes_an_index_with_one_line_per_file() {

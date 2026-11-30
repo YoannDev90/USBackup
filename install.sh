@@ -7,11 +7,13 @@
 #   # or with options:
 #   curl -fsSL ... | bash -s -- --prefix ~/.local --no-service
 #
+# Re-running the command updates an existing install: no flag needed.
+#
 # Options (pass after -- when piping):
 #   --prefix DIR     Install directory (default: ~/.local/bin)
 #   --version X.Y.Z  Install a specific version instead of latest
 #   --no-service     Skip the background agent service install prompt
-#   --force          Overwrite an existing binary without asking
+#   --force          Reinstall even when the same version is already installed
 
 set -euo pipefail
 
@@ -30,7 +32,7 @@ while [[ $# -gt 0 ]]; do
         --no-service) INSTALL_SERVICE="no"; shift ;;
         --force)      FORCE=1; shift ;;
         -h|--help)
-            sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -115,44 +117,53 @@ DOWNLOAD_URL="$(printf '%s' "$RELEASE_JSON" \
 
 info "Version ${VERSION} — ${ASSET}"
 
-# ---------------------------------------------------------------- download
-echo "→ Downloading ${ASSET} …"
-curl -fsSL -o "${TMP_DIR}/${ASSET}" "$DOWNLOAD_URL"
-info "Binary downloaded"
-
-# ---------------------------------------------------------------- checksum
-CHECKSUMS_URL="${DOWNLOAD_URL%/*}/SHA256SUMS"
-echo "→ Verifying SHA256 checksum …"
-if curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "$CHECKSUMS_URL" 2>/dev/null; then
-    EXPECTED="$(grep -E "[ /]${ASSET}\$" "${TMP_DIR}/SHA256SUMS" | awk '{print $1}' | head -1)"
-    if [[ -z "$EXPECTED" ]]; then
-        warn "No checksum entry for ${ASSET} in SHA256SUMS; skipping verification."
-    else
-        ACTUAL="$("${SHA256_CMD[@]}" "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
-        [[ "$ACTUAL" == "$EXPECTED" ]] || die "Checksum verification FAILED — refusing to install."
-        info "Checksum OK"
-    fi
-else
-    warn "SHA256SUMS not found in this release; skipping verification."
-fi
-
-chmod +x "${TMP_DIR}/${ASSET}"
-
-# ---------------------------------------------------------------- install binary
+# ---------------------------------------------------------------- existing install
 mkdir -p "$INSTALL_PREFIX"
 DEST="${INSTALL_PREFIX}/${BIN_NAME}"
 
-if [[ -e "$DEST" && "$FORCE" -ne 1 ]]; then
-    if [[ -t 0 ]]; then
-        read -r -p "${DEST} already exists. Overwrite? [y/N] " ans
-        [[ "$ans" =~ ^[Yy]$ ]] || die "Aborted."
-    else
-        die "${DEST} exists. Re-run with --force to overwrite."
+# Updating is the common case, so it needs no flag: only a reinstall of the
+# very same version needs --force (and skips the download entirely).
+SKIP_INSTALL=0
+if [[ -x "$DEST" ]]; then
+    INSTALLED_VERSION="$("$DEST" --version 2>/dev/null | awk '{print $NF}')" || INSTALLED_VERSION=""
+    if [[ "$INSTALLED_VERSION" == "$VERSION" && "$FORCE" -ne 1 ]]; then
+        info "Already up to date (${VERSION}) at ${DEST} (--force reinstalls)."
+        SKIP_INSTALL=1
+    elif [[ "$INSTALLED_VERSION" == "$VERSION" ]]; then
+        info "Reinstalling ${VERSION}"
+    elif [[ -n "$INSTALLED_VERSION" ]]; then
+        info "Updating ${INSTALLED_VERSION} → ${VERSION}"
     fi
 fi
 
-install -m 0755 "${TMP_DIR}/${ASSET}" "$DEST"
-info "Installed to ${DEST}"
+if [[ "$SKIP_INSTALL" -eq 0 ]]; then
+    # ------------------------------------------------------------ download
+    echo "→ Downloading ${ASSET} …"
+    curl -fsSL -o "${TMP_DIR}/${ASSET}" "$DOWNLOAD_URL"
+    info "Binary downloaded"
+
+    # ------------------------------------------------------------ checksum
+    CHECKSUMS_URL="${DOWNLOAD_URL%/*}/SHA256SUMS"
+    echo "→ Verifying SHA256 checksum …"
+    if curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "$CHECKSUMS_URL" 2>/dev/null; then
+        EXPECTED="$(grep -E "[ /]${ASSET}\$" "${TMP_DIR}/SHA256SUMS" | awk '{print $1}' | head -1)"
+        if [[ -z "$EXPECTED" ]]; then
+            warn "No checksum entry for ${ASSET} in SHA256SUMS; skipping verification."
+        else
+            ACTUAL="$("${SHA256_CMD[@]}" "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+            [[ "$ACTUAL" == "$EXPECTED" ]] || die "Checksum verification FAILED — refusing to install."
+            info "Checksum OK"
+        fi
+    else
+        warn "SHA256SUMS not found in this release; skipping verification."
+    fi
+
+    chmod +x "${TMP_DIR}/${ASSET}"
+
+    # ------------------------------------------------------------ install binary
+    install -m 0755 "${TMP_DIR}/${ASSET}" "$DEST"
+    info "Installed to ${DEST}"
+fi
 
 # PATH hint
 case ":${PATH}:" in
@@ -187,3 +198,4 @@ fi
 
 echo
 info "Done! Run '${BIN_NAME} --help' to get started."
+info "Later updates: '${BIN_NAME} --update' (or re-run this script)."

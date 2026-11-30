@@ -54,6 +54,11 @@ Detects your OS/arch (Linux amd64/arm64, macOS universal), verifies the
 SHA256 checksum, installs to `~/.local/bin`, and offers to set up the
 background agent (systemd on Linux, launchd on macOS).
 
+Re-run the same command to update: the installed version is read first, so an
+older build is replaced without any flag, and an up-to-date one is left alone
+(`--force` reinstalls it). Once installed, `usbackup --update` does the same
+job from the binary itself.
+
 ### Quick install (Windows)
 
 ```powershell
@@ -261,6 +266,8 @@ Commands (default = daemon):
   --dry-run                 Plan the run and report what would change; write
                             nothing (combine with --once or the daemon)
   --install-service         Install and enable the background service
+  --update                  Download the latest release and replace this
+                            binary (checks its SHA256 first)
   --help, -h                Show this help
   --version, -V             Show version
 
@@ -272,6 +279,10 @@ Log verbosity flags (combinable with any command):
   -q,  --quiet              warn   — warnings and errors only
   RUST_LOG=<filter>         overrides the flags above
                                    (e.g. RUST_LOG=usbackup::handler=debug)
+
+Update flags:
+  --force                   With --update: reinstall even when the running
+                            build is already the latest release
 
 Smart probe flags (combinable with any command):
   --smart                   Probe target key before backup and tune engine
@@ -297,6 +308,7 @@ usbackup verify ABCD-1234 --snapshot 2026-11-30_09-12-00
 usbackup restore ABCD-1234 --to ~/recovered     # newest snapshot, elsewhere
 usbackup restore ABCD-1234 --keep-existing      # only bring back what is missing
 usbackup --install-service            # set up the background service
+usbackup --update                     # replace this binary with the latest release
 ```
 
 When the agent runs **without a TTY** (as a background service), unknown devices are recorded as *pending* and a desktop notification tells you to run `usbackup approve <uuid>` from a terminal.
