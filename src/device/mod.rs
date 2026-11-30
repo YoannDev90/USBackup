@@ -65,9 +65,7 @@ impl UsbPartition {
         match uuid {
             Some(u) => self.uuid.as_deref() == Some(u) && ids_match,
             None => {
-                vendor_id.is_some()
-                    && self.vendor_id == vendor_id
-                    && self.product_id == product_id
+                vendor_id.is_some() && self.vendor_id == vendor_id && self.product_id == product_id
             }
         }
     }

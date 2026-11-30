@@ -2,8 +2,8 @@
 
 use crate::sync::copy::copy_file_atomic;
 use crate::sync::engine::{
-    DEFAULT_BULK_CONCURRENCY, DEFAULT_BULK_THRESHOLD, DEFAULT_BUFFER_SIZE,
-    DEFAULT_METADATA_CONCURRENCY, EngineParams,
+    EngineParams, DEFAULT_BUFFER_SIZE, DEFAULT_BULK_CONCURRENCY, DEFAULT_BULK_THRESHOLD,
+    DEFAULT_METADATA_CONCURRENCY,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -17,12 +17,24 @@ use sysinfo::Disks;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static REPROBE: AtomicBool = AtomicBool::new(false);
 
-pub fn set_enabled(v: bool) { ENABLED.store(v, Ordering::Relaxed); }
-pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
-pub fn is_enabled() -> bool { enabled() }
-pub fn set_reprobe(v: bool) { REPROBE.store(v, Ordering::Relaxed); }
-pub fn reprobe() -> bool { REPROBE.load(Ordering::Relaxed) }
-pub fn is_reprobe() -> bool { reprobe() }
+pub fn set_enabled(v: bool) {
+    ENABLED.store(v, Ordering::Relaxed);
+}
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+pub fn is_enabled() -> bool {
+    enabled()
+}
+pub fn set_reprobe(v: bool) {
+    REPROBE.store(v, Ordering::Relaxed);
+}
+pub fn reprobe() -> bool {
+    REPROBE.load(Ordering::Relaxed)
+}
+pub fn is_reprobe() -> bool {
+    reprobe()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Tuning {
@@ -126,12 +138,18 @@ fn run_probe(dest: &Path, probe_root: &Path, started: Instant) -> Result<Tuning,
     }
     let mut files: Vec<PathBuf> = Vec::with_capacity(SMALL_FILE_COUNT);
     for i in 0..SMALL_FILE_COUNT {
-        files.push(src_dir.join(format!("d{}", i % 50)).join(format!("f{i}.bin")));
+        files.push(
+            src_dir
+                .join(format!("d{}", i % 50))
+                .join(format!("f{i}.bin")),
+        );
     }
 
     let mut rates: Vec<(usize, f64)> = Vec::new();
     for &c in &[1usize, 2, 4, 8] {
-        if started.elapsed() > BUDGET { break; }
+        if started.elapsed() > BUDGET {
+            break;
+        }
         let dst_dir = probe_root.join(format!("dst_small_c{c}"));
         let _ = fs::remove_dir_all(&dst_dir);
         fs::create_dir_all(&dst_dir).map_err(TuneError::Io)?;
@@ -205,7 +223,9 @@ fn run_probe(dest: &Path, probe_root: &Path, started: Instant) -> Result<Tuning,
     let mut best_tp = 0.0f64;
     let mut buf_results: Vec<(usize, f64)> = Vec::new();
     for &b in &[256 * 1024usize, 1024 * 1024, 4 * 1024 * 1024] {
-        if started.elapsed() > BUDGET { break; }
+        if started.elapsed() > BUDGET {
+            break;
+        }
         let dst = probe_root.join(format!("bulk_buf_{}.bin", b));
         let t0 = Instant::now();
         let mut buf = vec![0u8; b];
@@ -249,8 +269,12 @@ fn run_probe(dest: &Path, probe_root: &Path, started: Instant) -> Result<Tuning,
                 copy_file_atomic(&src, &dst, &mut buf)
             }
         });
-        let r1 = h1.join().map_err(|_| TuneError::Io(io::Error::other("thread panicked")))?;
-        let r2 = h2.join().map_err(|_| TuneError::Io(io::Error::other("thread panicked")))?;
+        let r1 = h1
+            .join()
+            .map_err(|_| TuneError::Io(io::Error::other("thread panicked")))?;
+        let r2 = h2
+            .join()
+            .map_err(|_| TuneError::Io(io::Error::other("thread panicked")))?;
         r1.map_err(|e| TuneError::Io(e.into()))?;
         r2.map_err(|e| TuneError::Io(e.into()))?;
         let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
@@ -291,11 +315,18 @@ fn run_probe(dest: &Path, probe_root: &Path, started: Instant) -> Result<Tuning,
 
 fn create_symlink_best_effort(src: &Path, dst: &Path) -> bool {
     #[cfg(unix)]
-    { std::os::unix::fs::symlink(src, dst).is_ok() }
+    {
+        std::os::unix::fs::symlink(src, dst).is_ok()
+    }
     #[cfg(windows)]
-    { std::os::windows::fs::symlink_file(src, dst).is_ok() }
+    {
+        std::os::windows::fs::symlink_file(src, dst).is_ok()
+    }
     #[cfg(not(any(unix, windows)))]
-    { let _ = (src, dst); false }
+    {
+        let _ = (src, dst);
+        false
+    }
 }
 
 fn clamp_pow2(value: f64, min: u64, max: u64) -> u64 {
@@ -328,5 +359,3 @@ fn free_bytes_for(dest: &Path) -> u64 {
     }
     free
 }
-
-

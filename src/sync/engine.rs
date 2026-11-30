@@ -332,7 +332,9 @@ impl SyncEngine {
         // the removal of its (destination-only) children.
         let files: Vec<&PlanItem> = plan
             .iter()
-            .filter(|i| i.action != Action::CreateDir && !(i.action == Action::Remove && i.meta.is_dir))
+            .filter(|i| {
+                i.action != Action::CreateDir && !(i.action == Action::Remove && i.meta.is_dir)
+            })
             .collect();
         if !files.is_empty() {
             let (bulk, meta): (Vec<&PlanItem>, Vec<&PlanItem>) =

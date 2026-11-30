@@ -179,7 +179,9 @@ fn whole_disk_name(device: &str) -> Option<&str> {
     let split = device.rfind('s')?;
     let (head, tail) = device.split_at(split);
     let suffix = &tail[1..];
-    if head.ends_with(|c: char| c.is_ascii_digit()) && !suffix.is_empty() && suffix.chars().all(|c: char| c.is_ascii_digit())
+    if head.ends_with(|c: char| c.is_ascii_digit())
+        && !suffix.is_empty()
+        && suffix.chars().all(|c: char| c.is_ascii_digit())
     {
         Some(head)
     } else {

@@ -8,8 +8,8 @@ mod notifications;
 mod service;
 mod storage;
 mod sync;
-mod tune;
 mod tui_lock;
+mod tune;
 
 use crate::storage::{load_config, PendingDevice};
 use log::{debug, error, info, warn};

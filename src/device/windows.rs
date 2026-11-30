@@ -31,10 +31,7 @@ fn vid_pid_from_pnp(pnp_id: &str) -> (Option<u16>, Option<u16>) {
 
 fn hex_after(s: &str, marker: &str) -> Option<u16> {
     let rest = &s[s.find(marker)? + marker.len()..];
-    let digits: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_hexdigit())
-        .collect();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
     u16::from_str_radix(&digits, 16).ok()
 }
 
@@ -48,9 +45,9 @@ fn vid_pid_from_usb_parent(wmi: &WMIConnection, pnp_id: &str) -> (Option<u16>, O
         return (None, None);
     }
 
-    let entities: Vec<HashMap<String, Variant>> = match wmi.raw_query(
-        "SELECT DeviceID FROM Win32_PnPEntity WHERE DeviceID LIKE 'USB\\VID_%'",
-    ) {
+    let entities: Vec<HashMap<String, Variant>> = match wmi
+        .raw_query("SELECT DeviceID FROM Win32_PnPEntity WHERE DeviceID LIKE 'USB\\VID_%'")
+    {
         Ok(entities) => entities,
         Err(e) => {
             debug!("device: Win32_PnPEntity query failed: {}", e);
@@ -168,10 +165,7 @@ pub fn find_usb_partitions() -> Vec<UsbPartition> {
 
 pub async fn mount_partition(part: &str) -> bool {
     // Windows auto-mounts volumes on drive letters; nothing to do.
-    debug!(
-        "device: Windows mount: {} is auto-mounted by the OS",
-        part
-    );
+    debug!("device: Windows mount: {} is auto-mounted by the OS", part);
     true
 }
 

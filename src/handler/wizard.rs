@@ -1,5 +1,5 @@
-use crate::handler::github::{download_gitignore, fetch_gitignore_templates};
 use crate::device::{is_removable_mount, mount_partition, to_devnode};
+use crate::handler::github::{download_gitignore, fetch_gitignore_templates};
 use crate::models::device::{BackupRule, DeviceAction, DeviceConfig};
 use dialoguer::{Confirm, FuzzySelect, Input, MultiSelect, Select};
 use log::{debug, error, info, warn};
@@ -28,9 +28,7 @@ pub async fn run_wizard(
 
     for i in 0..15 {
         // Attempt active mount for the partition matching our UUID + VID/PID
-        if let Some(part) =
-            crate::device::find_partition_by_uuid(uuid, Some(vid), Some(pid))
-        {
+        if let Some(part) = crate::device::find_partition_by_uuid(uuid, Some(vid), Some(pid)) {
             if mount_partition(&part.devnode).await {
                 info!("Mount successful for {}", part.devnode);
             }
@@ -42,15 +40,18 @@ pub async fn run_wizard(
             .iter()
             .filter(|d| {
                 let mount = d.mount_point().to_string_lossy();
-                if mount.starts_with("/boot") || mount == "/" || mount == "/home" || mount.is_empty()
+                if mount.starts_with("/boot")
+                    || mount == "/"
+                    || mount == "/home"
+                    || mount.is_empty()
                 {
                     return false;
                 }
                 // Prefer a strict match: disk backing devnode is our USB partition
                 let disk_devnode = to_devnode(&d.name().to_string_lossy());
-                let strict = crate::device::find_usb_partitions().iter().any(|p| {
-                    p.uuid.as_deref() == Some(uuid) && p.devnode == disk_devnode
-                });
+                let strict = crate::device::find_usb_partitions()
+                    .iter()
+                    .any(|p| p.uuid.as_deref() == Some(uuid) && p.devnode == disk_devnode);
                 if strict {
                     return true;
                 }
@@ -86,7 +87,10 @@ pub async fn run_wizard(
         return Ok(());
     }
 
-    let labels: Vec<&str> = mount_choices.iter().map(|(label, _)| label.as_str()).collect();
+    let labels: Vec<&str> = mount_choices
+        .iter()
+        .map(|(label, _)| label.as_str())
+        .collect();
     let selection = Select::new()
         .with_prompt("Which one is your USB disk?")
         .items(&labels)

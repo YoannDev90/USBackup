@@ -27,7 +27,10 @@ pub fn install() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let template = include_str!("../../usbackup.plist");
     let content = template
         .replace("%EXE_PATH%", &exe_path.display().to_string())
-        .replace("%LOG_PATH%", &logs.join("usbackup.log").display().to_string());
+        .replace(
+            "%LOG_PATH%",
+            &logs.join("usbackup.log").display().to_string(),
+        );
     std::fs::write(&plist_path, content)?;
 
     // launchd's gui domain is keyed by the numeric user id.

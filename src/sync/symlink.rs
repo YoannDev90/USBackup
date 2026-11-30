@@ -134,8 +134,8 @@ fn create_symlink_os(target: &Path, dst: &Path) -> Result<()> {
             .map(|p| p.join(target))
             .unwrap_or_else(|| target.to_path_buf()),
     )
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
+    .map(|m| m.is_dir())
+    .unwrap_or(false);
 
     let first = if as_dir {
         std::os::windows::fs::symlink_dir(target, dst)
