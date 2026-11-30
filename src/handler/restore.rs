@@ -104,11 +104,14 @@ pub fn restore_snapshot(
     report.errors = stats.errors;
 
     if let Some(index) = store.load_index(entry).map_err(|e| e.to_string())? {
+        // Index paths are `/`-separated; rel_paths use the platform separator.
+        let kept: std::collections::HashSet<String> = plan
+            .iter()
+            .filter(|p| p.action == Action::Skip)
+            .map(|p| p.rel_path.to_string_lossy().replace('\\', "/"))
+            .collect();
         for line in &index {
-            if plan
-                .iter()
-                .any(|p| p.action == Action::Skip && p.rel_path.to_string_lossy() == line.path)
-            {
+            if kept.contains(&line.path) {
                 continue; // deliberately left alone
             }
             match digest::hash_file(&target.join(&line.path)) {
