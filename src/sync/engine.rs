@@ -240,8 +240,15 @@ impl SyncEngine {
         // removed wholesale: `remove_dir_all` would delete the entry that prune
         // is supposed to leave alone.
         let mut protected_dirs: HashSet<PathBuf> = HashSet::new();
+        // One memo for both passes: the destination walk and the plan filter
+        // ask the same questions about the same directories.
+        let mut excluded_cache = crate::sync::filter::ExclusionCache::default();
         for meta in dst_index.iter() {
-            if self.exclude.is_excluded_deep(&meta.rel_path, meta.is_dir) {
+            if self.exclude.is_excluded_deep_cached(
+                &meta.rel_path,
+                meta.is_dir,
+                &mut excluded_cache,
+            ) {
                 insert_ancestors(&mut protected_dirs, &meta.rel_path);
             }
         }
@@ -250,9 +257,11 @@ impl SyncEngine {
         }
 
         plan.retain(|item| {
-            let excluded = self
-                .exclude
-                .is_excluded_deep(&item.rel_path, item.meta.is_dir);
+            let excluded = self.exclude.is_excluded_deep_cached(
+                &item.rel_path,
+                item.meta.is_dir,
+                &mut excluded_cache,
+            );
             if item.action != Action::Remove {
                 return !excluded;
             }
@@ -395,6 +404,12 @@ impl SyncEngine {
             Durability::Volume => self.flush_volume(&meta_pool, plan, dst_root),
         }
 
+        // The throttled callback may have skipped the last few files: report
+        // the final totals so a bar never stops short of 100%.
+        if let Some(cb) = &self.progress {
+            cb(&state.snapshot_progress());
+        }
+
         Ok(state.into_stats(started.elapsed()))
     }
 
@@ -524,7 +539,9 @@ impl SyncEngine {
         if is_file_action {
             state.files_done.fetch_add(1, Ordering::Relaxed);
             if let Some(cb) = &self.progress {
-                cb(&state.snapshot_progress());
+                if state.progress_due() {
+                    cb(&state.snapshot_progress());
+                }
             }
         }
     }
@@ -688,7 +705,15 @@ struct RunState {
     errors: AtomicU64,
     /// Fixed at plan time: `Skip` items never advance during the run.
     files_skipped: u64,
+    /// When the run started, and when progress was last emitted. A callback
+    /// that formats a message per file costs more than the copy it reports.
+    started: Instant,
+    last_progress_ms: AtomicU64,
 }
+
+/// Minimum spacing between two progress callbacks. Fast enough for a smooth
+/// bar, slow enough that 100k files do not pay for 100k format + lock pairs.
+const PROGRESS_INTERVAL_MS: u64 = 100;
 
 impl RunState {
     fn new(plan: &[PlanItem]) -> Self {
@@ -718,7 +743,23 @@ impl RunState {
             symlinks_failed: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             files_skipped,
+            started: Instant::now(),
+            last_progress_ms: AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// True when the callback should run now: at most once per
+    /// [`PROGRESS_INTERVAL_MS`], plus the first item so a short run still
+    /// reports once.
+    fn progress_due(&self) -> bool {
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last_progress_ms.load(Ordering::Relaxed);
+        if last != u64::MAX && now.saturating_sub(last) < PROGRESS_INTERVAL_MS {
+            return false;
+        }
+        self.last_progress_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
     fn snapshot_progress(&self) -> Progress {
@@ -936,6 +977,39 @@ mod tests {
         assert_eq!(last.files_done, last.files_total);
         assert_eq!(last.bytes_done, last.bytes_total);
         assert_eq!(last.percent(), 100);
+    }
+
+    #[test]
+    fn progress_is_throttled_but_never_misses_the_end() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        // More files than the interval allows callbacks for in a fast run.
+        fs::create_dir_all(&src).unwrap();
+        for i in 0..500 {
+            fs::write(src.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+
+        let count = Arc::new(AtomicU64::new(0));
+        let sink = Arc::clone(&count);
+        let engine = SyncEngine {
+            progress: Some(Box::new(move |p| {
+                sink.fetch_add(1, Ordering::Relaxed);
+                // The callback is the expensive part the throttle exists for.
+                std::hint::black_box(format!("{} / {} files", p.files_done, p.files_total));
+            })),
+            ..SyncEngine::default()
+        };
+
+        let stats = engine.run(&src, &dst, false).unwrap();
+        assert_eq!(stats.files_copied, 500);
+
+        let reports = count.load(Ordering::Relaxed);
+        assert!(reports > 0, "at least the final report is emitted");
+        assert!(
+            reports < 500,
+            "{reports} callbacks for 500 files: the throttle did not apply"
+        );
     }
 
     #[test]

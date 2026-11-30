@@ -140,6 +140,21 @@ fn bench_sync(c: &mut Criterion) {
                 .unwrap()
         });
     });
+
+    // Same no-op with exclusion patterns in play: the plan asks the filter
+    // about every entry and every ancestor, which a pattern-free filter
+    // short-circuits.
+    let filtered = SyncEngine {
+        exclude: sync::filter::Filter::builder()
+            .add_pattern("*.tmp")
+            .add_pattern("node_modules/")
+            .add_pattern(".git/")
+            .build(),
+        ..SyncEngine::default()
+    };
+    group.bench_function("noop_filtered", |b| {
+        b.iter(|| filtered.run(&src_10k, &dst_noop_10k, false).unwrap());
+    });
     group.finish();
 
     // The same no-op at the design's 100k-file scale: pure verify cost.
@@ -213,6 +228,52 @@ fn bench_durability(c: &mut Criterion) {
             },
         );
     }
+    group.finish();
+}
+
+/// What a per-file progress callback costs on a cold copy: the CLI formats a
+/// message and takes the bar's lock for every file unless the engine throttles.
+fn bench_progress(c: &mut Criterion) {
+    if sweeps_only() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    seed_small(&src, 10_000);
+    let dst = dir.path().join("dst");
+
+    let mut group = c.benchmark_group("progress_10k");
+    bound(&mut group);
+    group.throughput(Throughput::Elements(10_000));
+    // No flush, so the callback is not buried under the end-of-run fsyncs.
+    group.bench_function("none", |b| {
+        let engine = SyncEngine::default().with_durability(Durability::None);
+        b.iter_batched(
+            || {
+                let _ = fs::remove_dir_all(&dst);
+                dst.clone()
+            },
+            |d| engine.run(&src, &d, false).unwrap(),
+            BatchSize::SmallInput,
+        );
+    });
+    group.bench_function("none_with_callback", |b| {
+        let engine = SyncEngine {
+            progress: Some(Box::new(|p: &sync::progress::Progress| {
+                std::hint::black_box(format!("{} / {} files", p.files_done, p.files_total));
+            })),
+            ..SyncEngine::default()
+        }
+        .with_durability(Durability::None);
+        b.iter_batched(
+            || {
+                let _ = fs::remove_dir_all(&dst);
+                dst.clone()
+            },
+            |d| engine.run(&src, &d, false).unwrap(),
+            BatchSize::SmallInput,
+        );
+    });
     group.finish();
 }
 
@@ -356,6 +417,7 @@ criterion_group!(
     bench_scan,
     bench_sync,
     bench_durability,
+    bench_progress,
     bench_snapshot
 );
 criterion_main!(benches);
