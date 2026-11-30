@@ -39,7 +39,8 @@ pub enum Action {
 /// One planned operation.
 #[derive(Debug, Clone)]
 pub struct PlanItem {
-    pub rel_path: PathBuf,
+    /// Shared with the scan index, so a plan does not copy every path.
+    pub rel_path: std::sync::Arc<Path>,
     pub meta: EntryMeta,
     pub action: Action,
 }
@@ -196,7 +197,7 @@ mod tests {
 
     fn meta(path: &str, len: u64, secs_ago: u64) -> EntryMeta {
         EntryMeta {
-            rel_path: PathBuf::from(path),
+            rel_path: std::sync::Arc::from(Path::new(path)),
             len,
             mtime: SystemTime::now() - Duration::from_secs(secs_ago),
             is_dir: false,
@@ -207,7 +208,7 @@ mod tests {
 
     fn dir_meta(path: &str) -> EntryMeta {
         EntryMeta {
-            rel_path: PathBuf::from(path),
+            rel_path: std::sync::Arc::from(Path::new(path)),
             len: 0,
             mtime: SystemTime::now(),
             is_dir: true,
@@ -218,7 +219,7 @@ mod tests {
 
     fn link_meta(path: &str, target: &str) -> EntryMeta {
         EntryMeta {
-            rel_path: PathBuf::from(path),
+            rel_path: std::sync::Arc::from(Path::new(path)),
             len: target.len() as u64,
             mtime: SystemTime::now(),
             is_dir: false,
@@ -311,7 +312,11 @@ mod tests {
         dst.insert(meta("same.txt", 10, 6)); // unchanged (within tolerance)
 
         let plan = compare(&src, &dst, false);
-        let by = |p: &str| plan.iter().find(|i| i.rel_path == Path::new(p)).unwrap();
+        let by = |p: &str| {
+            plan.iter()
+                .find(|i| i.rel_path.as_ref() == Path::new(p))
+                .unwrap()
+        };
         assert_eq!(by("same.txt").action, Action::Skip);
         assert_eq!(by("new.txt").action, Action::Copy);
     }
@@ -345,7 +350,11 @@ mod tests {
         let dst = TreeIndex::new();
 
         let plan = compare(&src, &dst, false);
-        let by = |p: &str| plan.iter().find(|i| i.rel_path == Path::new(p)).unwrap();
+        let by = |p: &str| {
+            plan.iter()
+                .find(|i| i.rel_path.as_ref() == Path::new(p))
+                .unwrap()
+        };
         assert_eq!(by("d").action, Action::CreateDir);
         assert_eq!(by("d/l").action, Action::Symlink);
     }

@@ -262,11 +262,11 @@ impl SyncEngine {
             if self
                 .protect
                 .iter()
-                .any(|p| item.rel_path == *p || item.rel_path.starts_with(p))
+                .any(|p| item.rel_path.as_ref() == p || item.rel_path.starts_with(p))
             {
                 return false;
             }
-            !(item.meta.is_dir && protected_dirs.contains(&item.rel_path))
+            !(item.meta.is_dir && protected_dirs.contains(item.rel_path.as_ref()))
         });
         Ok(plan)
     }
@@ -892,9 +892,9 @@ mod tests {
     fn large_file_is_classified_bulk() {
         let engine = SyncEngine::default();
         let mk = |len: u64, action| PlanItem {
-            rel_path: PathBuf::from("f"),
+            rel_path: std::sync::Arc::from(Path::new("f")),
             meta: crate::sync::tree::EntryMeta {
-                rel_path: PathBuf::from("f"),
+                rel_path: std::sync::Arc::from(Path::new("f")),
                 len,
                 mtime: std::time::SystemTime::UNIX_EPOCH,
                 is_dir: false,

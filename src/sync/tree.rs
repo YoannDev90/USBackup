@@ -13,6 +13,7 @@
 use crate::sync::error::{Result, SyncError};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 use walkdir::WalkDir;
 
@@ -20,7 +21,11 @@ use walkdir::WalkDir;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryMeta {
     /// Path relative to the scanned root. Never starts with a separator.
-    pub rel_path: PathBuf,
+    ///
+    /// Shared with the index key (`Arc`) rather than stored twice: a scan of a
+    /// million files would otherwise keep two copies of every path, and a plan
+    /// item's clone would copy the string again.
+    pub rel_path: Arc<Path>,
     /// Size in bytes. For a symlink this is the length of the target string,
     /// not the size of the referent.
     pub len: u64,
@@ -33,10 +38,11 @@ pub struct EntryMeta {
     pub link_target: Option<PathBuf>,
 }
 
-/// An indexed tree: relative path → metadata.
+/// An indexed tree: relative path → metadata. The key and the entry's
+/// `rel_path` are the same `Arc<Path>`.
 #[derive(Debug, Default)]
 pub struct TreeIndex {
-    entries: HashMap<PathBuf, EntryMeta>,
+    entries: HashMap<Arc<Path>, EntryMeta>,
 }
 
 impl TreeIndex {
@@ -64,9 +70,14 @@ impl TreeIndex {
         self.entries.values()
     }
 
+    /// Key and entry together, for callers that need the path as well.
+    pub fn iter_pairs(&self) -> impl Iterator<Item = (&Arc<Path>, &EntryMeta)> {
+        self.entries.iter()
+    }
+
     /// Insert an entry. Used by the scanner and by tests.
     pub(crate) fn insert(&mut self, meta: EntryMeta) {
-        self.entries.insert(meta.rel_path.clone(), meta);
+        self.entries.insert(Arc::clone(&meta.rel_path), meta);
     }
 
     /// Keep only entries for which `keep` returns true, dropping the rest.
@@ -141,7 +152,7 @@ pub fn scan(root: &Path) -> Result<TreeIndex> {
         };
 
         index.insert(EntryMeta {
-            rel_path,
+            rel_path: Arc::from(rel_path),
             len,
             mtime,
             is_dir,
@@ -184,6 +195,25 @@ mod tests {
         // Directory entries are indexed too.
         assert!(idx.get(Path::new("a")).unwrap().is_dir);
         assert!(idx.get(Path::new("a/b")).unwrap().is_dir);
+    }
+
+    #[test]
+    fn the_index_key_and_the_entry_share_one_path() {
+        // The whole point of the Arc: a scanned tree must not keep a second
+        // copy of every relative path.
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        fs::write(dir.path().join("a/b/c.txt"), b"hello").unwrap();
+
+        let idx = scan(dir.path()).unwrap();
+        for (key, meta) in idx.iter_pairs() {
+            assert!(
+                Arc::ptr_eq(key, &meta.rel_path),
+                "{} is stored twice",
+                key.display()
+            );
+        }
+        assert!(!idx.is_empty());
     }
 
     #[cfg(unix)]
