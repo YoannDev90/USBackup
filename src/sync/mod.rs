@@ -27,6 +27,7 @@ pub mod durability;
 pub mod engine;
 pub mod error;
 pub mod filter;
+pub mod hash;
 pub mod link;
 pub mod meta;
 pub mod preflight;

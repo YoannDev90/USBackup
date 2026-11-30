@@ -42,7 +42,7 @@ pub struct EntryMeta {
 /// `rel_path` are the same `Arc<Path>`.
 #[derive(Debug, Default)]
 pub struct TreeIndex {
-    entries: HashMap<Arc<Path>, EntryMeta>,
+    entries: crate::sync::hash::FastMap<Arc<Path>, EntryMeta>,
 }
 
 impl TreeIndex {
