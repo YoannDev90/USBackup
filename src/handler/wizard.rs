@@ -226,10 +226,16 @@ pub async fn run_wizard(
         None
     };
 
-    let unmount_after = Confirm::new()
-        .with_prompt("Automatically unmount the key after backup?")
-        .default(true)
-        .interact()?;
+    // Windows has no unmount backend: asking would promise something the
+    // post-backup step cannot do.
+    let unmount_after = if crate::device::UNMOUNT_SUPPORTED {
+        Confirm::new()
+            .with_prompt("Automatically unmount the key after backup?")
+            .default(true)
+            .interact()?
+    } else {
+        false
+    };
 
     let post_script: String = Input::new()
         .with_prompt("Optional post-backup shell command (leave empty for none)")

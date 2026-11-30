@@ -205,13 +205,9 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     info!("USBackup service started. Waiting for devices...");
 
-    let watch = match nusb::watch_devices() {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("Initialization error: {}", e);
-            return Ok(());
-        }
-    };
+    // A failure here is fatal: exiting 0 would tell the service manager the
+    // daemon shut down cleanly and it would not restart it.
+    let watch = nusb::watch_devices().map_err(|e| format!("Failed to watch USB devices: {}", e))?;
 
     use futures_lite::StreamExt;
     let mut stream = watch;

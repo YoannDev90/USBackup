@@ -433,7 +433,7 @@ async fn inner_trigger_backup(
         // Global Post-backup actions for the device
         let should_unmount = device_config.backup_rules.iter().any(|r| r.unmount_after);
 
-        if should_unmount {
+        if should_unmount && crate::device::UNMOUNT_SUPPORTED {
             info!("Unmounting device {:?}", usb_path);
             if !crate::device::unmount_by_mount_point(&usb_path).await {
                 error!("Failed to unmount {:?} after backup", usb_path);

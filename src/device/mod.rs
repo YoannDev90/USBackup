@@ -19,6 +19,12 @@ pub use macos::*;
 #[cfg(target_os = "windows")]
 pub use windows::*;
 
+/// Whether this backend can unmount a volume after a backup.
+#[cfg(windows)]
+pub const UNMOUNT_SUPPORTED: bool = false;
+#[cfg(not(windows))]
+pub const UNMOUNT_SUPPORTED: bool = true;
+
 /// A USB block partition with the metadata needed to correlate it to a
 /// hotplug event (vendor_id/product_id) and to a backup config (uuid).
 #[derive(Debug, Clone)]
