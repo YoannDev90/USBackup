@@ -184,7 +184,10 @@ directory, at the end of the run.
 - **Copy** — atomic temp-file + rename, preserving mtime and permissions;
   bounded parallelism with separate metadata and bulk-I/O pools.
 - **Snapshots** — incremental hard-link snapshots with retention, or a plain
-  mirror. Symlinks are preserved as-is and never dereferenced.
+  mirror. On a volume without hard links (FAT32, exFAT) an unchanged file is
+  not rewritten: the index points at the snapshot that owns the bytes, so a
+  snapshot costs one index write instead of a full copy. Symlinks are
+  preserved as-is and never dereferenced.
 - **Portable** — no `unsafe`, no C dependencies; cross-compiles to Linux,
   macOS and Windows.
 
@@ -201,6 +204,7 @@ measured on local NVMe under Linux:
 | Cold backup, 100 000 files | ~640 ms (≈156 k files/s) |
 | No-op verify, 100 000 files | ~512 ms |
 | Incremental snapshot, 10 000 hard links | ~64 ms, now mostly plan time (hashes are reused, not re-read) |
+| Incremental snapshot, 10 000 files on a link-less volume | ~104 ms, 0 bytes and 0 file writes (pointers only) |
 
 An unchanged re-run and an incremental snapshot used to pay for work they did
 not need: an incremental snapshot re-hashed every file of the new tree instead
@@ -282,7 +286,7 @@ Unit tests cover the HMAC sign/verify round-trip, tamper detection, canonical se
 - [x] HMAC-SHA256 signature verification.
 - [x] Automatic partition mounting via `udisksctl`.
 - [x] Platform-native config and log paths (XDG, `%APPDATA%`, `~/Library`).
-- [x] Incremental snapshots (hard links + `latest` symlink).
+- [x] Incremental snapshots (hard links, or index pointers on FAT32/exFAT).
 - [x] Post-backup actions (script + unmount, supervised).
 - [x] Desktop notifications.
 - [x] Device actions: Whitelist / AskEachTime / IgnoreForever.

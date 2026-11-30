@@ -49,12 +49,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Snapshots no longer rewrite unchanged files on FAT32/exFAT** — a volume
+  without hard links used to copy every file of every snapshot. The index now
+  carries a `from` field naming the snapshot that owns the bytes, so an
+  unchanged file is written once and only referenced afterwards; `restore` and
+  `verify` follow it, and pruning moves the bytes into a survivor before
+  deleting a snapshot that still owned some. Ten thousand unchanged files:
+  0 bytes and 0 file writes, 104 ms per snapshot instead of 3.9 s on the
+  development container. The index also records each file's mtime, which is
+  what makes change detection work when the base directory no longer holds the
+  files. A snapshot of such a volume is not a self-contained mirror: reading
+  the files it points at needs `usbackup`.
 - **`durability` per rule** — `none`, `batched_final` (default), `volume`
   (one `syncfs` per run, Linux) and `per_file`, asked for by the wizard and
   stored in `.usbackup.toml`. On a 10k-file copy `volume` costs 0.7 s against
   4.1 s for one fsync per file.
 - **A warning when snapshots cannot link** — an incremental rule on FAT32 or
-  exFAT now says up front that every snapshot will be a full copy.
+  exFAT says up front that unchanged files are referenced from the previous
+  snapshot's index rather than written again, and that restoring needs
+  `usbackup`.
 - **`usbackup verify <uuid>`** — re-hashes a snapshot against its index and
   reports missing, corrupted and unexpected files (exit status 1 on a
   problem). Checks integrity, not authenticity.
