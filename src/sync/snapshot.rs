@@ -426,7 +426,12 @@ impl SnapshotStore {
         // so a snapshot mirrors what a filtered rsync incremental would copy.
         // Filtering the index -- not the plan -- keeps the manifest's
         // files/bytes counts below describing the snapshot's real content.
-        src_index.retain(|meta| !self.filter.is_excluded_deep(&meta.rel_path, meta.is_dir));
+        let mut excluded_cache = crate::sync::filter::ExclusionCache::default();
+        src_index.retain(|meta| {
+            !self
+                .filter
+                .is_excluded_deep_cached(&meta.rel_path, meta.is_dir, &mut excluded_cache)
+        });
 
         let now = Utc::now();
         let dir_name = self.unique_dir_name(&manifest, now);

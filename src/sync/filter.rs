@@ -32,6 +32,13 @@ pub struct Filter {
 }
 
 /// Accumulates patterns before building an immutable [`Filter`].
+/// Memo for [`Filter::is_excluded_deep_cached`]: one entry per directory
+/// visited during a single plan.
+#[derive(Debug, Default)]
+pub struct ExclusionCache {
+    dirs: std::collections::HashMap<std::path::PathBuf, bool>,
+}
+
 #[derive(Debug)]
 pub struct FilterBuilder {
     explicit: GitignoreBuilder,
@@ -117,9 +124,21 @@ impl Filter {
         FilterBuilder::new().build()
     }
 
+    /// True when no pattern can ever match, so every check is a no-op.
+    ///
+    /// Worth asking once per entry: `Gitignore::matched` still walks its
+    /// structures for a path that cannot match anything, and the plan calls
+    /// this for every file plus every ancestor.
+    pub fn is_empty(&self) -> bool {
+        self.explicit.is_empty() && self.gitignores.is_empty()
+    }
+
     /// True when `rel_path` is excluded. `is_dir` enables directory-only
     /// patterns. Returns the reason when excluded.
     pub fn excluded(&self, rel_path: &Path, is_dir: bool) -> Option<ExcludedBy> {
+        if self.is_empty() {
+            return None;
+        }
         // Explicit patterns win first, so a rule's own excludes always apply.
         // `matched` returns Match<&Glob>; a Whitelist (`!pattern`) means the
         // path is explicitly re-included and must NOT be excluded.
@@ -170,6 +189,38 @@ impl Filter {
         self.has_excluded_ancestor(rel_path)
     }
 
+    /// [`Filter::is_excluded_deep`] with a per-directory memo.
+    ///
+    /// Every entry asks about itself and each of its ancestors, so a tree of
+    /// N files costs N x depth glob matches without this. The answer for a
+    /// directory is the same for all its children, so one lookup per directory
+    /// is enough.
+    pub fn is_excluded_deep_cached(
+        &self,
+        rel_path: &Path,
+        is_dir: bool,
+        cache: &mut ExclusionCache,
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if self.excluded(rel_path, is_dir).is_some() {
+            return true;
+        }
+        let Some(parent) = rel_path.parent() else {
+            return false;
+        };
+        if parent.as_os_str().is_empty() {
+            return false;
+        }
+        if let Some(hit) = cache.dirs.get(parent) {
+            return *hit;
+        }
+        let value = self.is_excluded_deep_cached(parent, true, cache);
+        cache.dirs.insert(parent.to_path_buf(), value);
+        value
+    }
+
     /// True when any ancestor directory of `rel_path` is excluded.
     fn has_excluded_ancestor(&self, rel_path: &Path) -> bool {
         rel_path
@@ -185,6 +236,50 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn the_memo_agrees_with_the_uncached_check() {
+        let f = Filter::builder()
+            .add_pattern("*.tmp")
+            .add_pattern("node_modules/")
+            .add_pattern(".git/")
+            .build();
+        let paths = [
+            "a.txt",
+            "a.tmp",
+            "node_modules",
+            "node_modules/pkg/index.js",
+            "node_modules/pkg/deep/x.js",
+            ".git/objects/ab/cdef",
+            "src/.git/config",
+            "src/main.rs",
+            "src/nested/dir/file.tmp",
+        ];
+
+        let mut cache = ExclusionCache::default();
+        for path in paths {
+            let path = Path::new(path);
+            let is_dir = !path
+                .extension()
+                .is_some_and(|e| e == "rs" || e == "txt" || e == "tmp" || e == "js");
+            assert_eq!(
+                f.is_excluded_deep(path, is_dir),
+                f.is_excluded_deep_cached(path, is_dir, &mut cache),
+                "{path:?} (is_dir={is_dir})"
+            );
+        }
+        // A fresh memo per path must agree too: the answer cannot depend on
+        // which paths were asked about before.
+        for path in paths {
+            let path = Path::new(path);
+            let mut fresh = ExclusionCache::default();
+            assert_eq!(
+                f.is_excluded_deep(path, true),
+                f.is_excluded_deep_cached(path, true, &mut fresh),
+                "{path:?}"
+            );
+        }
+    }
 
     #[test]
     fn excludes_by_explicit_pattern() {
