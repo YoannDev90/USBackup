@@ -1,6 +1,8 @@
 use crate::device::{find_usb_partitions, mount_partition, to_devnode};
+use crate::models::device::BackupRule;
 use crate::models::device::DeviceConfig;
 use crate::notifications;
+use crate::sync::SyncError;
 use chrono;
 use directories::ProjectDirs;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -10,8 +12,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use sysinfo::Disks;
 use tokio::process::Command as TokioCommand;
-use crate::models::device::BackupRule;
-use crate::sync::SyncError;
 
 // Keep this public if you plan to call it elsewhere,
 // otherwise mark it allowed or remove it.
@@ -91,6 +91,17 @@ pub async fn trigger_backup_by_uuid(vid: u16, pid: u16, uuid: &str) -> Option<De
                 conf.backup_rules.len(),
                 conf.signature.as_deref().unwrap_or("<none>")
             );
+            if !config_matches_device(&conf, vid, pid, uuid) {
+                error!(
+                    "SECURITY ALERT: .usbackup.toml on {:?} describes another device; refusing to run it",
+                    mount_point
+                );
+                notifications::notify_backup_error(
+                    &conf.name,
+                    "Configuration does not match this key. Backup cancelled.",
+                );
+                return None;
+            }
             if main_config.secret_key.is_empty() {
                 error!(
                     "Refusing to verify {:?}: the local config has no secret key (corrupt or unreadable)",
@@ -124,6 +135,14 @@ pub async fn trigger_backup_by_uuid(vid: u16, pid: u16, uuid: &str) -> Option<De
         error!("Unable to mount device {} after 30s.", uuid);
     }
     None
+}
+
+/// Whether a signed config describes the device the udev event reported.
+/// A legacy config without a UUID is accepted on VID/PID alone.
+fn config_matches_device(conf: &DeviceConfig, vid: u16, pid: u16, uuid: &str) -> bool {
+    conf.vendor_id == vid
+        && conf.product_id == pid
+        && conf.uuid.as_deref().map_or(true, |u| u == uuid)
 }
 
 async fn inner_trigger_backup(
@@ -230,8 +249,7 @@ async fn inner_trigger_backup(
                 // two keys plugged in it can select the wrong one.
                 let disk_devnode = to_devnode(&name);
                 let matches = usb_parts.iter().any(|p| {
-                    p.matches(config_uuid, config_vid, config_pid)
-                        && p.devnode == disk_devnode
+                    p.matches(config_uuid, config_vid, config_pid) && p.devnode == disk_devnode
                 });
 
                 if matches {
@@ -474,7 +492,12 @@ async fn run_post_backup_script(script: &str, source: &str, device_name: &str) -
     let (shell, shell_flag) = ("sh", "-c");
     #[cfg(windows)]
     let (shell, shell_flag) = ("cmd", "/C");
-    match TokioCommand::new(shell).arg(shell_flag).arg(script).output().await {
+    match TokioCommand::new(shell)
+        .arg(shell_flag)
+        .arg(script)
+        .output()
+        .await
+    {
         Ok(out) if out.status.success() => {
             info!("Post-backup script succeeded for {}", source);
             true
@@ -535,20 +558,18 @@ fn run_engine_sync(
             Some(n) if n > 0 => RetentionPolicy::keep_last(n),
             _ => RetentionPolicy::default(),
         };
-        store
-            .create_snapshot(src, &policy)
-            .map(|r| {
-                (
-                    format!(
-                        "snapshot {}: {} copied, {} linked, {} symlinks preserved",
-                        r.dir_name,
-                        r.stats.files_copied,
-                        r.stats.files_linked,
-                        r.stats.symlinks_preserved
-                    ),
-                    0,
-                )
-            })
+        store.create_snapshot(src, &policy).map(|r| {
+            (
+                format!(
+                    "snapshot {}: {} copied, {} linked, {} symlinks preserved",
+                    r.dir_name,
+                    r.stats.files_copied,
+                    r.stats.files_linked,
+                    r.stats.symlinks_preserved
+                ),
+                0,
+            )
+        })
     } else {
         let mut engine = SyncEngine {
             exclude: filter,
@@ -573,10 +594,7 @@ fn run_engine_sync(
     }
 }
 
-fn resolve_tuning(
-    device_config: &DeviceConfig,
-    usb_path: &Path,
-) -> Option<crate::tune::Tuning> {
+fn resolve_tuning(device_config: &DeviceConfig, usb_path: &Path) -> Option<crate::tune::Tuning> {
     if !crate::tune::enabled() {
         return None;
     }
@@ -599,7 +617,10 @@ fn resolve_tuning(
             Some(t)
         }
         Err(e) => {
-            warn!("Smart probe failed for {:?}: {}; using defaults", usb_path, e);
+            warn!(
+                "Smart probe failed for {:?}: {}; using defaults",
+                usb_path, e
+            );
             None
         }
     }
@@ -814,5 +835,60 @@ mod engine_e2e {
 
         assert_eq!(errors, 1, "summary was: {}", summary);
         assert!(dst.join("ok.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod device_binding {
+    use super::config_matches_device;
+    use crate::models::device::{DeviceAction, DeviceConfig};
+
+    fn config(uuid: Option<&str>) -> DeviceConfig {
+        DeviceConfig {
+            name: "k".into(),
+            vendor_id: 0x1234,
+            product_id: 0x5678,
+            uuid: uuid.map(str::to_string),
+            signature: None,
+            action: DeviceAction::Whitelist,
+            backup_rules: vec![],
+        }
+    }
+
+    #[test]
+    fn accepts_the_matching_key() {
+        assert!(config_matches_device(
+            &config(Some("AAAA")),
+            0x1234,
+            0x5678,
+            "AAAA"
+        ));
+    }
+
+    #[test]
+    fn rejects_another_keys_config() {
+        assert!(!config_matches_device(
+            &config(Some("BBBB")),
+            0x1234,
+            0x5678,
+            "AAAA"
+        ));
+        assert!(!config_matches_device(
+            &config(Some("AAAA")),
+            0x9999,
+            0x5678,
+            "AAAA"
+        ));
+        assert!(!config_matches_device(
+            &config(Some("AAAA")),
+            0x1234,
+            0x9999,
+            "AAAA"
+        ));
+    }
+
+    #[test]
+    fn accepts_a_legacy_config_without_uuid() {
+        assert!(config_matches_device(&config(None), 0x1234, 0x5678, "AAAA"));
     }
 }

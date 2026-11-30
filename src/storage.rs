@@ -212,23 +212,44 @@ pub fn save_config(config: &AppConfig) -> Result<(), Box<dyn std::error::Error +
 /// A toml upgrade could therefore invalidate every signature on every USB
 /// key. This function owns the format: fixed field order, one `key=value`
 /// per line, rules separated by a record separator.
+/// Escape the characters that delimit fields and records, so a value can
+/// never shift the payload's structure (a path may contain a newline on Unix,
+/// and an exclude pattern may contain the unit separator).
+fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{1f}' => out.push_str("\\u001f"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn canonical_form(config: &DeviceConfig) -> String {
     let mut out = String::new();
-    out.push_str(&format!("name={}\n", config.name));
+    out.push_str(&format!("name={}\n", escape(&config.name)));
     out.push_str(&format!("vendor_id={}\n", config.vendor_id));
     out.push_str(&format!("product_id={}\n", config.product_id));
     out.push_str(&format!(
         "uuid={}\n",
-        config.uuid.as_deref().unwrap_or("")
+        escape(config.uuid.as_deref().unwrap_or(""))
     ));
     out.push_str(&format!("action={:?}\n", config.action));
     for rule in &config.backup_rules {
         out.push_str("rule\n");
-        out.push_str(&format!("source_path={}\n", rule.source_path));
-        out.push_str(&format!("destination_path={}\n", rule.destination_path));
-        // U+001F unit separator: cannot appear in gitignore patterns from
-        // the bundled list in any meaningful way, keeps joins unambiguous.
-        out.push_str(&format!("exclude={}\n", rule.exclude.join("\u{1f}")));
+        out.push_str(&format!("source_path={}\n", escape(&rule.source_path)));
+        out.push_str(&format!(
+            "destination_path={}\n",
+            escape(&rule.destination_path)
+        ));
+        // U+001F unit separator between patterns; each pattern is escaped
+        // first so a pattern cannot forge a separator.
+        let excludes: Vec<String> = rule.exclude.iter().map(|p| escape(p)).collect();
+        out.push_str(&format!("exclude={}\n", excludes.join("\u{1f}")));
         out.push_str(&format!("delete_missing={}\n", rule.delete_missing));
         out.push_str(&format!("incremental={}\n", rule.incremental));
         // Appended only when set: configs without retention keep the exact
@@ -239,7 +260,7 @@ pub fn canonical_form(config: &DeviceConfig) -> String {
         out.push_str(&format!("unmount_after={}\n", rule.unmount_after));
         out.push_str(&format!(
             "post_backup_script={}\n",
-            rule.post_backup_script.as_deref().unwrap_or("")
+            escape(rule.post_backup_script.as_deref().unwrap_or(""))
         ));
         out.push_str("endrule\n");
     }
@@ -426,13 +447,30 @@ mod tests {
             product_id: 2,
             product: "p".into(),
         };
-        let s = toml::to_string(&Wrapper {
-            pending: vec![p],
-        })
-        .unwrap();
+        let s = toml::to_string(&Wrapper { pending: vec![p] }).unwrap();
         let back: Wrapper = toml::from_str(&s).unwrap();
         assert_eq!(back.pending[0].uuid, "X");
         assert_eq!(back.pending[0].vendor_id, 1);
+    }
+
+    #[test]
+    fn canonical_form_escapes_delimiters() {
+        let mut config = sample_config();
+        config.name = "a\nvendor_id=1".into();
+        config.backup_rules[0].source_path = "/tmp/a\u{1f}b\\c".into();
+        config.backup_rules[0].exclude = vec!["x\ny".into()];
+
+        let form = canonical_form(&config);
+
+        assert_eq!(
+            form.lines().filter(|l| l.starts_with("vendor_id=")).count(),
+            1,
+            "a newline in a value must not forge a field"
+        );
+        assert_eq!(form.lines().filter(|l| *l == "rule").count(), 1);
+        assert!(form.contains("name=a\\nvendor_id=1\n"));
+        assert!(form.contains(r"source_path=/tmp/a\u001fb\\c"));
+        assert!(form.contains("exclude=x\\ny\n"));
     }
 
     #[test]
@@ -453,7 +491,10 @@ mod tests {
     fn empty_secret_key_never_signs_or_verifies() {
         let mut config = sample_config();
         sign_config(&mut config, "");
-        assert!(config.signature.is_none(), "must not sign with an empty key");
+        assert!(
+            config.signature.is_none(),
+            "must not sign with an empty key"
+        );
         assert!(!verify_signature(&config, ""));
 
         sign_config(&mut config, "real-key");
