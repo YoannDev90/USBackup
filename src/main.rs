@@ -1,5 +1,6 @@
 use nusb::hotplug::HotplugEvent;
 
+mod backup_lock;
 mod device;
 mod handler;
 mod models;

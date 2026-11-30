@@ -131,6 +131,13 @@ async fn inner_trigger_backup(
     pre_found_mount: Option<std::path::PathBuf>,
 ) {
     info!("Preparing backup for {}", device_config.name);
+    // Serialize runs for the same key: a repeated udev event or a manual run
+    // must not write and prune the same destination concurrently.
+    let lock_key = device_config
+        .uuid
+        .clone()
+        .unwrap_or_else(|| device_config.name.clone());
+    let _backup_guard = crate::backup_lock::lock(&lock_key).await;
 
     // Windows: the rsync port cannot create the hard links that
     // incremental snapshots rely on, so they would silently lose their
