@@ -53,12 +53,25 @@ Examples:
 In a terminal the agent prompts interactively for unknown devices.
 Under systemd (no TTY) it stores them as pending and sends a desktop
 notification; approve them with `usbackup approve <uuid>`.";
-/// Check that required tools are available.
-/// Since the sync-engine is now the default backend, the external `rsync` binary
-/// is no longer required. This function currently passes (nothing essential to
-/// check beyond what the engine handles internally).
+/// Startup sanity check. Backups need no external sync tool, but on Linux the
+/// key is mounted and unmounted through `udisksctl`; warn once at startup
+/// instead of failing every backup later.
 fn check_dependencies() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(target_os = "linux")]
+    if !command_on_path("udisksctl") {
+        warn!(
+            "udisksctl not found on PATH: mounting and unmounting USB keys will fail \
+             (install udisks2)"
+        );
+    }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn command_on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+        .unwrap_or(false)
 }
 
 fn cmd_list_devices() {
