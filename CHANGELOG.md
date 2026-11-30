@@ -45,6 +45,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **No more half-full keys** — a run whose plan does not fit in the
   destination's free space is refused before the first write, and a snapshot
   that would not fit leaves no empty directory behind.
+- **Reserved log names** — a key whose name sanitises to a Windows device name
+  (`CON`, `NUL`, `COM1`, …) no longer loses its log file.
 - **Hardened systemd unit** — the user service now runs with
   `PrivateTmp`, `ProtectSystem=full`, protected kernel interfaces, restricted
   namespaces and `UMask=0077`.

@@ -5,7 +5,10 @@ mod device;
 mod handler;
 mod models;
 mod notifications;
+
 mod run_lock;
+#[cfg(test)]
+mod sanitizer_props;
 mod service;
 mod storage;
 mod sync;

@@ -52,6 +52,7 @@ sync-engine = []
 [dev-dependencies]
 tempfile = "3"
 criterion = "0.5"
+proptest = "1.8.0"
 
 [[bench]]
 name = "sync_engine"
