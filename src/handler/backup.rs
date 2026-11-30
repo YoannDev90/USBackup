@@ -841,6 +841,9 @@ fn find_local_gitignore(source_path: &str) -> Result<std::path::PathBuf, std::io
 /// root. Absolute prefixes, root and `.`/`..` components are dropped; `None`
 /// means the path would resolve to the device root itself (which a prune would
 /// empty).
+///
+/// The result is always `/`-separated, whatever the platform: it is shown in
+/// logs, compared with index paths, and Windows accepts `/` in a `Path::join`.
 pub(crate) fn sanitize_dest(destination_path: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for component in Path::new(destination_path).components() {
@@ -854,7 +857,7 @@ pub(crate) fn sanitize_dest(destination_path: &str) -> Option<String> {
     if parts.is_empty() {
         None
     } else {
-        Some(parts.join(std::path::MAIN_SEPARATOR_STR))
+        Some(parts.join("/"))
     }
 }
 

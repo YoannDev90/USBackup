@@ -54,7 +54,7 @@ proptest! {
                     dest
                 );
             }
-            for part in dest.split(std::path::MAIN_SEPARATOR) {
+            for part in dest.split('/') {
                 prop_assert!(!part.is_empty(), "empty component in {:?}", dest);
                 prop_assert!(part != "." && part != "..", "escaping component in {:?}", dest);
             }
