@@ -228,10 +228,18 @@ pub async fn run_wizard(
         Some(post_script)
     };
 
-    for idx in chosen_indices {
+    if chosen_indices.is_empty() {
+        warn!("No source folder selected: the device will have no backup rules.");
+    }
+    let chosen_sources: Vec<String> = chosen_indices
+        .iter()
+        .map(|&idx| available_sources[idx].clone())
+        .collect();
+    let destinations = rule_destinations(&dest_folder, &chosen_sources);
+    for (source, destination) in chosen_sources.into_iter().zip(destinations) {
         rules.push(BackupRule {
-            source_path: available_sources[idx].clone(),
-            destination_path: dest_folder.clone(),
+            source_path: source,
+            destination_path: destination,
             exclude: exclusions.clone(),
             delete_missing,
             incremental,
@@ -261,4 +269,114 @@ pub async fn run_wizard(
     );
 
     Ok(())
+}
+
+/// Destination folder for each selected source.
+///
+/// A single source keeps the user's folder as-is. With several sources each one
+/// gets its own subdirectory: rules share the same `delete_missing` setting, so
+/// a shared destination would let one rule prune another rule's files (and
+/// incremental rules would share one snapshot manifest).
+fn rule_destinations(base: &str, sources: &[String]) -> Vec<String> {
+    if sources.len() <= 1 {
+        return sources.iter().map(|_| base.to_string()).collect();
+    }
+    let mut used = std::collections::HashSet::new();
+    sources
+        .iter()
+        .map(|source| {
+            let raw = Path::new(source)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "backup".to_string());
+            let base_name = sanitize_component(&raw);
+            let mut name = base_name.clone();
+            let mut n = 1;
+            while !used.insert(name.clone()) {
+                n += 1;
+                name = format!("{}-{}", base_name, n);
+            }
+            join_dest(base, &name)
+        })
+        .collect()
+}
+
+/// Keep a source folder name safe as a single path component.
+fn sanitize_component(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "backup".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn join_dest(base: &str, name: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}/{}", base, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sources(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn single_source_keeps_the_base_destination() {
+        assert_eq!(
+            rule_destinations("backups/my_pc", &sources(&["/home/u/Documents"])),
+            vec!["backups/my_pc"]
+        );
+    }
+
+    #[test]
+    fn several_sources_get_distinct_subdirectories() {
+        let got = rule_destinations(
+            "backups/my_pc",
+            &sources(&["/home/u/Documents", "/home/u/Pictures"]),
+        );
+        assert_eq!(
+            got,
+            vec!["backups/my_pc/Documents", "backups/my_pc/Pictures"]
+        );
+    }
+
+    #[test]
+    fn duplicate_source_names_get_a_suffix() {
+        let got = rule_destinations("b", &sources(&["/a/docs", "/b/docs"]));
+        assert_eq!(got, vec!["b/docs", "b/docs-2"]);
+    }
+
+    #[test]
+    fn unsafe_source_names_are_sanitized() {
+        let got = rule_destinations("b", &sources(&["/x/a b", "/x/..", "/"]));
+        assert_eq!(got[0], "b/a_b");
+        assert_eq!(got[1], "b/backup");
+        assert_eq!(got[2], "b/backup-2");
+    }
+
+    #[test]
+    fn trailing_slashes_on_the_base_are_ignored() {
+        assert_eq!(
+            rule_destinations("backups/", &sources(&["/a/Docs", "/b/Pics"])),
+            vec!["backups/Docs", "backups/Pics"]
+        );
+    }
 }
