@@ -295,9 +295,23 @@ async fn inner_trigger_backup(
                 );
             }
 
-            let sanitized_dest = sanitize_dest(&rule.destination_path);
+            let sanitized_dest = match sanitize_dest(&rule.destination_path) {
+                Some(dest) => dest,
+                None => {
+                    error!(
+                        "Invalid destination {:?} for {}: refusing to sync to the device root",
+                        rule.destination_path, rule.source_path
+                    );
+                    notifications::notify_backup_error(
+                        &device_config.name,
+                        "Invalid backup destination in the configuration.",
+                    );
+                    has_errors = true;
+                    continue;
+                }
+            };
 
-            let full_dest = usb_path.join(sanitized_dest);
+            let full_dest = usb_path.join(&sanitized_dest);
 
             info!("Syncing {} to {:?}", rule.source_path, full_dest);
             debug!(
@@ -670,10 +684,25 @@ fn find_local_gitignore(source_path: &str) -> Result<std::path::PathBuf, std::io
     ))
 }
 
-/// Sanitize a backup destination so it always stays under the USB root.
-/// Strips leading slashes and neutralizes `..` traversal segments.
-fn sanitize_dest(destination_path: &str) -> String {
-    destination_path.trim_start_matches('/').replace("..", "__")
+/// Turn a rule's destination into a relative path that stays under the USB
+/// root. Absolute prefixes, root and `.`/`..` components are dropped; `None`
+/// means the path would resolve to the device root itself (which a prune would
+/// empty).
+fn sanitize_dest(destination_path: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for component in Path::new(destination_path).components() {
+        if let std::path::Component::Normal(name) = component {
+            let name = name.to_string_lossy();
+            if !name.is_empty() {
+                parts.push(name.into_owned());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(std::path::MAIN_SEPARATOR_STR))
+    }
 }
 
 #[cfg(test)]
@@ -721,22 +750,40 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strips_leading_slashes() {
-        assert_eq!(sanitize_dest("/backups/docs"), "backups/docs");
-        assert_eq!(sanitize_dest("//a/b"), "a/b");
+    fn sanitize_strips_absolute_prefixes() {
+        assert_eq!(
+            sanitize_dest("/backups/docs").as_deref(),
+            Some("backups/docs")
+        );
+        assert_eq!(sanitize_dest("//a/b").as_deref(), Some("a/b"));
+        #[cfg(windows)]
+        assert_eq!(sanitize_dest(r"C:\backups").as_deref(), Some("backups"));
     }
 
     #[test]
-    fn sanitize_neutralizes_parent_traversal() {
-        assert_eq!(sanitize_dest("../etc"), "__/etc");
-        assert_eq!(sanitize_dest("backups/../../etc"), "backups/__/__/etc");
-        assert_eq!(sanitize_dest(".."), "__");
+    fn sanitize_drops_parent_traversal() {
+        assert_eq!(sanitize_dest("../etc").as_deref(), Some("etc"));
+        assert_eq!(
+            sanitize_dest("backups/../../etc").as_deref(),
+            Some("backups/etc")
+        );
+    }
+
+    #[test]
+    fn sanitize_rejects_paths_that_reach_the_device_root() {
+        assert_eq!(sanitize_dest(""), None);
+        assert_eq!(sanitize_dest("/"), None);
+        assert_eq!(sanitize_dest(".."), None);
+        assert_eq!(sanitize_dest("./"), None);
     }
 
     #[test]
     fn sanitize_keeps_relative_paths() {
-        assert_eq!(sanitize_dest("backups/my_pc"), "backups/my_pc");
-        assert_eq!(sanitize_dest("a..b"), "a__b"); // even mid-name, conservative
+        assert_eq!(
+            sanitize_dest("backups/my_pc").as_deref(),
+            Some("backups/my_pc")
+        );
+        assert_eq!(sanitize_dest("a..b").as_deref(), Some("a..b"));
     }
 }
 
