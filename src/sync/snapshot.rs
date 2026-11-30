@@ -57,11 +57,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Directory (under the backup root) that holds the manifest.
-pub const MANIFEST_DIR: &str = ".usbackup";
+pub const MANIFEST_DIR: &str = crate::sync::engine::SNAPSHOT_MANIFEST_DIR;
 /// Manifest file name.
 pub const MANIFEST_FILE: &str = "snapshots.json";
 /// Directory (under the backup root) that holds snapshot subdirectories.
-pub const BACKUPS_DIR: &str = "backups";
+pub const BACKUPS_DIR: &str = crate::sync::engine::SNAPSHOT_BACKUPS_DIR;
 
 /// The manifest: every snapshot, **newest first**.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]

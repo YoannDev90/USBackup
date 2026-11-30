@@ -52,6 +52,7 @@ use crate::sync::symlink::{create_symlink, recreate_symlink};
 use crate::sync::tree::{scan, TreeIndex};
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,6 +71,13 @@ pub const DEFAULT_BULK_THRESHOLD: u64 = 1024 * 1024;
 /// Copy buffer for `Metadata`-class files (64 KiB) — smaller, since many run at
 /// once and each is tiny.
 pub const METADATA_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Reserved directory (inside a backup destination) that holds the snapshot
+/// manifest. Prune never removes it.
+pub const SNAPSHOT_MANIFEST_DIR: &str = ".usbackup";
+/// Reserved directory (inside a backup destination) that holds snapshot
+/// directories. Prune never removes it.
+pub const SNAPSHOT_BACKUPS_DIR: &str = "backups";
 
 // Per-thread copy buffer, reused across items so there is no allocation per
 // read or per file. Separate pools mean bulk workers and metadata workers are
@@ -134,6 +142,10 @@ pub struct SyncEngine {
     /// or any ancestor directory matches are dropped from the plan, so an
     /// excluded tree is neither copied nor pruned. [`Filter::none`] by default.
     pub exclude: Filter,
+    /// Relative roots that prune must never remove. Defaults to the snapshot
+    /// store ([`SNAPSHOT_MANIFEST_DIR`], [`SNAPSHOT_BACKUPS_DIR`]), which lives
+    /// inside the destination and must survive a plain mirror.
+    pub protect: Vec<PathBuf>,
     /// Cooperative cancellation flag; when set, pending items are skipped.
     pub cancel: Arc<AtomicBool>,
 }
@@ -148,6 +160,10 @@ impl Default for SyncEngine {
             progress: None,
             base_root: None,
             exclude: Filter::none(),
+            protect: vec![
+                PathBuf::from(SNAPSHOT_MANIFEST_DIR),
+                PathBuf::from(SNAPSHOT_BACKUPS_DIR),
+            ],
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -162,6 +178,7 @@ impl std::fmt::Debug for SyncEngine {
             .field("bulk_threshold", &self.bulk_threshold)
             .field("progress", &self.progress.is_some())
             .field("base_root", &self.base_root)
+            .field("protect", &self.protect)
             .field("cancel", &self.cancel)
             .finish()
     }
@@ -209,10 +226,38 @@ impl SyncEngine {
             TreeIndex::default()
         };
         let mut plan = compare(&src_index, &dst_index, prune);
+
+        // A directory that contains an excluded or protected entry must not be
+        // removed wholesale: `remove_dir_all` would delete the entry that prune
+        // is supposed to leave alone.
+        let mut protected_dirs: HashSet<PathBuf> = HashSet::new();
+        for meta in dst_index.iter() {
+            if self.exclude.is_excluded_deep(&meta.rel_path, meta.is_dir) {
+                insert_ancestors(&mut protected_dirs, &meta.rel_path);
+            }
+        }
+        for root in &self.protect {
+            insert_ancestors(&mut protected_dirs, root);
+        }
+
         plan.retain(|item| {
-            !self
+            let excluded = self
                 .exclude
-                .is_excluded_deep(&item.rel_path, item.meta.is_dir)
+                .is_excluded_deep(&item.rel_path, item.meta.is_dir);
+            if item.action != Action::Remove {
+                return !excluded;
+            }
+            if excluded {
+                return false;
+            }
+            if self
+                .protect
+                .iter()
+                .any(|p| item.rel_path == *p || item.rel_path.starts_with(p))
+            {
+                return false;
+            }
+            !(item.meta.is_dir && protected_dirs.contains(&item.rel_path))
         });
         Ok(plan)
     }
@@ -467,6 +512,17 @@ impl SyncEngine {
                 // the file still lands correctly.
                 self.execute_copy(state, src, dst, item);
             }
+        }
+    }
+}
+
+/// Add every ancestor directory of `path` (excluding `path` itself and the
+/// empty root) to `set`. Used to keep directories that contain a protected
+/// entry from being removed recursively.
+fn insert_ancestors(set: &mut HashSet<PathBuf>, path: &Path) {
+    for ancestor in path.ancestors().skip(1) {
+        if !ancestor.as_os_str().is_empty() {
+            set.insert(ancestor.to_path_buf());
         }
     }
 }
@@ -792,6 +848,54 @@ mod tests {
         );
         assert!(!dst.join("orphan.txt").exists(), "normal orphan pruned");
         assert_eq!(stats.errors, 0);
+    }
+
+    #[test]
+    fn prune_keeps_excluded_file_inside_an_orphan_dir() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("src.txt"), b"source").unwrap();
+        fs::create_dir_all(dst.join("orphan")).unwrap();
+        fs::write(dst.join("orphan/keep.log"), b"must survive").unwrap();
+
+        let engine = SyncEngine {
+            exclude: crate::sync::filter::Filter::builder()
+                .add_pattern("*.log")
+                .build(),
+            ..SyncEngine::default()
+        };
+        engine.run(&src, &dst, true).unwrap();
+
+        assert!(
+            dst.join("orphan/keep.log").exists(),
+            "an excluded file must survive even when its parent dir is pruned"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_the_snapshot_store() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("src.txt"), b"source").unwrap();
+        fs::create_dir_all(dst.join("backups/2026-01-01_00-00-00")).unwrap();
+        fs::write(dst.join("backups/2026-01-01_00-00-00/doc.txt"), b"history").unwrap();
+        fs::create_dir_all(dst.join(".usbackup")).unwrap();
+        fs::write(dst.join(".usbackup/snapshots.json"), b"{\"snapshots\":[]}").unwrap();
+
+        SyncEngine::default().run(&src, &dst, true).unwrap();
+
+        assert!(
+            dst.join("backups/2026-01-01_00-00-00/doc.txt").exists(),
+            "a plain mirror must not delete the snapshot history"
+        );
+        assert!(
+            dst.join(".usbackup/snapshots.json").exists(),
+            "a plain mirror must not delete the snapshot manifest"
+        );
     }
 
     #[test]
