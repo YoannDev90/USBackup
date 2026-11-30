@@ -37,12 +37,70 @@ pub fn find_partition_by_uuid(
     vendor_id: Option<u16>,
     product_id: Option<u16>,
 ) -> Option<UsbPartition> {
-    find_usb_partitions().into_iter().find(|part| {
-        let uuid_match = part.uuid.as_deref() == Some(uuid);
+    find_usb_partitions()
+        .into_iter()
+        .find(|part| part.matches(Some(uuid), vendor_id, product_id))
+}
+
+impl UsbPartition {
+    /// Whether this partition belongs to a configured device.
+    ///
+    /// `uuid` is the filesystem UUID from the signed config. When it is `None`
+    /// (legacy config), the vendor/product ids are required. A missing id on
+    /// the partition is treated as unknown, not as a mismatch, when a UUID is
+    /// available — udev does not always report it.
+    pub fn matches(
+        &self,
+        uuid: Option<&str>,
+        vendor_id: Option<u16>,
+        product_id: Option<u16>,
+    ) -> bool {
         let ids_match = match (vendor_id, product_id) {
-            (Some(v), Some(p)) => part.vendor_id == Some(v) && part.product_id == Some(p),
+            (Some(v), Some(p)) => {
+                self.vendor_id.map_or(true, |pv| pv == v)
+                    && self.product_id.map_or(true, |pp| pp == p)
+            }
             _ => true,
         };
-        uuid_match && ids_match
-    })
+        match uuid {
+            Some(u) => self.uuid.as_deref() == Some(u) && ids_match,
+            None => {
+                vendor_id.is_some()
+                    && self.vendor_id == vendor_id
+                    && self.product_id == product_id
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UsbPartition;
+
+    fn part(uuid: Option<&str>, vid: Option<u16>, pid: Option<u16>) -> UsbPartition {
+        UsbPartition {
+            devnode: "/dev/sdb1".into(),
+            uuid: uuid.map(str::to_string),
+            vendor_id: vid,
+            product_id: pid,
+        }
+    }
+
+    #[test]
+    fn uuid_match_ignores_unknown_ids() {
+        assert!(part(Some("AAAA"), None, None).matches(Some("AAAA"), Some(1), Some(2)));
+    }
+
+    #[test]
+    fn uuid_match_rejects_another_key() {
+        assert!(!part(Some("BBBB"), Some(1), Some(2)).matches(Some("AAAA"), Some(1), Some(2)));
+        assert!(!part(Some("AAAA"), Some(9), Some(2)).matches(Some("AAAA"), Some(1), Some(2)));
+    }
+
+    #[test]
+    fn legacy_config_falls_back_to_vid_pid() {
+        assert!(part(Some("AAAA"), Some(1), Some(2)).matches(None, Some(1), Some(2)));
+        assert!(!part(Some("AAAA"), Some(9), Some(2)).matches(None, Some(1), Some(2)));
+        assert!(!part(Some("AAAA"), Some(1), Some(2)).matches(None, None, None));
+    }
 }

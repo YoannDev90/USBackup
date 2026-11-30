@@ -1,4 +1,4 @@
-use crate::device::{find_usb_partitions, is_removable_mount, mount_partition, to_devnode};
+use crate::device::{find_usb_partitions, mount_partition, to_devnode};
 use crate::models::device::DeviceConfig;
 use crate::notifications;
 use chrono;
@@ -21,7 +21,7 @@ pub async fn trigger_backup(device_config: &DeviceConfig) {
     inner_trigger_backup(&mut dc, None).await;
 }
 
-pub async fn trigger_backup_by_uuid(_vid: u16, _pid: u16, uuid: &str) -> Option<DeviceConfig> {
+pub async fn trigger_backup_by_uuid(vid: u16, pid: u16, uuid: &str) -> Option<DeviceConfig> {
     info!(
         "Waiting for device {} to be mounted to load local config...",
         uuid
@@ -49,40 +49,34 @@ pub async fn trigger_backup_by_uuid(_vid: u16, _pid: u16, uuid: &str) -> Option<
                 "  {} uuid={:?} vid={:04x?} pid={:04x?}",
                 part.devnode, part.uuid, part.vendor_id, part.product_id
             );
-            if part.uuid.as_deref() == Some(uuid) {
-                debug!(
-                    "Partition {} matches; attempting udisksctl mount",
-                    part.devnode
-                );
-                if mount_partition(&part.devnode).await {
-                    // Success
+            if !part.matches(Some(uuid), Some(vid), Some(pid)) {
+                continue;
+            }
+            debug!(
+                "Partition {} matches; attempting udisksctl mount",
+                part.devnode
+            );
+            if mount_partition(&part.devnode).await {
+                debug!("Mounted {}", part.devnode);
+            }
+            // Locate where it is mounted. Only the partition we just mounted
+            // is accepted: another key mounted under /media must not win.
+            let disks = Disks::new_with_refreshed_list();
+            if let Some(d) = disks.iter().find(|d| {
+                let mount = d.mount_point().to_string_lossy();
+                // Strict filter: ignore system and home partitions
+                if mount == "/"
+                    || mount.starts_with("/boot")
+                    || mount.starts_with("/home")
+                    || mount.starts_with("/run/user")
+                {
+                    return false;
                 }
-                // Locate where it is mounted
-                let disks = Disks::new_with_refreshed_list();
-                if let Some(d) = disks.iter().find(|d| {
-                    let mount = d.mount_point().to_string_lossy();
-                    // Strict filter: ignore system and home partitions
-                    if mount == "/"
-                        || mount.starts_with("/boot")
-                        || mount.starts_with("/home")
-                        || mount.starts_with("/run/user")
-                    {
-                        return false;
-                    }
-
-                    // Mounted under /run/media or /media: almost certainly our key
-                    if is_removable_mount(&mount) {
-                        return true;
-                    }
-
-                    // Otherwise verify the backing device node matches our partition
-                    let disk_devnode = to_devnode(&d.name().to_string_lossy());
-                    disk_devnode == part.devnode
-                }) {
-                    debug!("Found mount point: {:?}", d.mount_point());
-                    found_mount_point = Some(d.mount_point().to_path_buf());
-                    break;
-                }
+                to_devnode(&d.name().to_string_lossy()) == part.devnode
+            }) {
+                debug!("Found mount point: {:?}", d.mount_point());
+                found_mount_point = Some(d.mount_point().to_path_buf());
+                break;
             }
         }
         attempts += 1;
@@ -172,10 +166,16 @@ async fn inner_trigger_backup(
                 tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
             }
 
-            // ATTEMPT MOUNT ON EVERY TRY if not mounted
+            // Mount only the partition this config belongs to. Mounting every
+            // USB partition can touch another plugged-in key.
             let usb_parts = find_usb_partitions();
-            for part in usb_parts {
-                if mount_partition(&part.devnode).await {
+            let config_uuid = device_config.uuid.as_deref();
+            let config_vid = (device_config.vendor_id != 0).then_some(device_config.vendor_id);
+            let config_pid = (device_config.product_id != 0).then_some(device_config.product_id);
+            for part in &usb_parts {
+                if part.matches(config_uuid, config_vid, config_pid)
+                    && mount_partition(&part.devnode).await
+                {
                     info!("Mount successful for {}", part.devnode);
                 }
             }
@@ -207,35 +207,14 @@ async fn inner_trigger_backup(
                     file_system
                 );
 
-                // Detection strategy: UUID first, then name heuristics
-                let mut matches = false;
-
-                // Try matching by UUID if available
-                if let Some(conf_uuid) = &device_config.uuid {
-                    // A sysinfo disk matches if its backing devnode is the USB
-                    // partition with our UUID (correlates disk -> udev partition).
-                    let disk_devnode = to_devnode(&name);
-                    if find_usb_partitions().iter().any(|p| {
-                        p.uuid.as_deref() == Some(conf_uuid.as_str()) && p.devnode == disk_devnode
-                    }) {
-                        matches = true;
-                    }
-                }
-
-                if !matches {
-                    let is_removable = is_removable_mount(&mount_point);
-
-                    if mount_point
-                        .to_lowercase()
-                        .contains(&device_config.name.to_lowercase())
-                        || name
-                            .to_lowercase()
-                            .contains(&device_config.name.to_lowercase())
-                        || is_removable
-                    {
-                        matches = true;
-                    }
-                }
+                // Correlate the mounted disk with the exact udev partition
+                // recorded in the config. No name or "removable" fallback: with
+                // two keys plugged in it can select the wrong one.
+                let disk_devnode = to_devnode(&name);
+                let matches = usb_parts.iter().any(|p| {
+                    p.matches(config_uuid, config_vid, config_pid)
+                        && p.devnode == disk_devnode
+                });
 
                 if matches {
                     found_mount_point = Some(disk.mount_point().to_path_buf());
