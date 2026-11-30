@@ -45,10 +45,8 @@ wmi = "0.15"
 plist = "1"
 
 [features]
-default = ["sync-engine"]
-# Pure-Rust sync engine that replaces the external `rsync` binary.
-# Enabled by default: the engine is the default backend; `rsync` is no longer
-# required and will be removed in a future release.
+# The pure-Rust sync engine is the only backend. The feature name is kept as a
+# no-op so existing `--features sync-engine` invocations keep working.
 sync-engine = []
 
 [dev-dependencies]

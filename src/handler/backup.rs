@@ -9,16 +9,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use sysinfo::Disks;
-// Only the rsync path reads a child's piped stdout/stderr; the sync-engine
-// path gets progress via callback, so these imports are unused there.
-#[cfg(not(feature = "sync-engine"))]
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
-// Named only by the sync-engine path (run_engine_sync); gated with it so the
-// default rsync build stays warning-free.
-#[cfg(feature = "sync-engine")]
 use crate::models::device::BackupRule;
-#[cfg(feature = "sync-engine")]
 use crate::sync::SyncError;
 
 // Keep this public if you plan to call it elsewhere,
@@ -381,75 +373,6 @@ async fn inner_trigger_backup(
                     }
                 }
             }
-            #[cfg(feature = "sync-engine")]
-            {
-            }
-            #[cfg(feature = "sync-engine")]
-            {
-                let pb = ProgressBar::new(100);
-                pb.set_style(
-                    ProgressStyle::with_template(
-                        "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {msg} ({pos}%)",
-                    )
-                    .unwrap()
-                    .progress_chars("#>-"),
-                );
-                pb.set_message(format!(
-                    "Syncing {}",
-                    Path::new(&rule.source_path)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                ));
-
-                // The engine is synchronous (blocking I/O): run it off the async
-                // executor with spawn_blocking, the pattern main.rs already uses.
-                let rule_owned = rule.clone();
-                let dest = full_dest.clone();
-                let pb_progress = pb.clone();
-                let tuning_for_task = tuning.clone();
-                let join = tokio::task::spawn_blocking(move || {
-                    run_engine_sync(&rule_owned, &dest, pb_progress, tuning_for_task.as_ref())
-                })
-                .await;
-                pb.finish_and_clear();
-
-                match join {
-                    Ok(Ok(summary)) => {
-                        info!("Success for {}", rule.source_path);
-                        debug!("sync-engine summary: {}", summary);
-                        append_to_log(&device_config.name, &rule.source_path, &summary);
-                        if let Some(script) = &rule.post_backup_script {
-                            if !run_post_backup_script(
-                                script,
-                                &rule.source_path,
-                                &device_config.name,
-                            )
-                            .await
-                            {
-                                has_errors = true;
-                            }
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        error!("Sync engine failed for {}: {}", rule.source_path, e);
-                        notifications::notify_backup_error(
-                            &device_config.name,
-                            "Sync error. Check the logs.",
-                        );
-                        append_to_log(
-                            &device_config.name,
-                            &rule.source_path,
-                            &format!("FAILED: {}", e),
-                        );
-                        has_errors = true;
-                    }
-                    Err(e) => {
-                        error!("Sync task join error for {}: {}", rule.source_path, e);
-                        has_errors = true;
-                    }
-                }
-            }
         }
 
         if has_errors {
@@ -570,7 +493,6 @@ async fn run_post_backup_script(script: &str, source: &str, device_name: &str) -
 ///
 /// Extracted from the backup flow so the exact composition backup.rs runs can
 /// be exercised end-to-end in a test (`engine_e2e` below).
-#[cfg(feature = "sync-engine")]
 fn run_engine_sync(
     rule: &BackupRule,
     dest: &Path,
@@ -688,6 +610,45 @@ fn sanitize_dest(destination_path: &str) -> String {
 mod tests {
     use super::sanitize_dest;
 
+    #[tokio::test]
+    async fn post_backup_script_runs_once_per_rule() {
+        use crate::models::device::{BackupRule, DeviceAction, DeviceConfig};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let usb = dir.path().join("usb");
+        let counter = dir.path().join("count.txt");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&usb).unwrap();
+        std::fs::write(src.join("a.txt"), b"payload").unwrap();
+
+        let mut conf = DeviceConfig {
+            name: "review-test".into(),
+            vendor_id: 0,
+            product_id: 0,
+            uuid: None,
+            signature: None,
+            action: DeviceAction::Whitelist,
+            backup_rules: vec![BackupRule {
+                source_path: src.to_string_lossy().into_owned(),
+                destination_path: "dst".into(),
+                exclude: vec![],
+                delete_missing: true,
+                incremental: false,
+                post_backup_script: Some(format!("echo x >> {}", counter.display())),
+                unmount_after: false,
+            }],
+        };
+        super::inner_trigger_backup(&mut conf, Some(usb.clone())).await;
+
+        let runs = std::fs::read_to_string(&counter)
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        let _ = std::fs::remove_file(super::get_log_path("review-test"));
+        assert_eq!(runs, 1, "one rule must run its post-backup script once");
+    }
+
     #[test]
     fn sanitize_strips_leading_slashes() {
         assert_eq!(sanitize_dest("/backups/docs"), "backups/docs");
@@ -713,7 +674,7 @@ mod tests {
 /// for the USB mount point; the engine writes the same layout it would on the
 /// key. Proves `--exclude`/`.gitignore` are honoured on both the plain and the
 /// incremental (snapshot) path.
-#[cfg(all(test, feature = "sync-engine"))]
+#[cfg(test)]
 mod engine_e2e {
     use super::run_engine_sync;
     use crate::models::device::BackupRule;
