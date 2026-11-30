@@ -106,6 +106,22 @@ pub fn link_or_copy(from: &Path, to: &Path, buf: &mut [u8]) -> Result<LinkOutcom
     }
 }
 
+/// Whether `dir` can hold hard links, decided by making one.
+///
+/// Used before an incremental run to warn once that snapshots on this
+/// filesystem (FAT32, exFAT) will be full copies instead of ~free links. The
+/// probe files are removed immediately; they are dot-named so a leftover from
+/// a crash is recognisable.
+pub fn supports_hardlinks(dir: &Path) -> bool {
+    let stamp = std::process::id();
+    let a = dir.join(format!(".usbackup-link-probe-a-{stamp}"));
+    let b = dir.join(format!(".usbackup-link-probe-b-{stamp}"));
+    let linked = std::fs::write(&a, b"").is_ok() && std::fs::hard_link(&a, &b).is_ok();
+    let _ = std::fs::remove_file(&b);
+    let _ = std::fs::remove_file(&a);
+    linked
+}
+
 /// Remove `path` if present, without ever following it (a symlink is unlinked,
 /// its target untouched). Not an error when it is already absent.
 fn remove_if_exists(path: &Path) -> Result<()> {

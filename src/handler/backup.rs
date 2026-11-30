@@ -279,19 +279,26 @@ async fn inner_trigger_backup(
 
         let tuning = resolve_tuning(device_config, &usb_path);
         if let Some(t) = &tuning {
-            if !t.hard_links {
-                for rule in &device_config.backup_rules {
-                    if rule.incremental {
-                        warn!(
-                            "Smart probe: target does not support hard links; incremental snapshots will copy instead of link"
-                        );
-                    }
-                }
-            }
             if t.free_bytes > 0 && t.free_bytes < 64 * 1024 * 1024 {
                 warn!(
                     "Smart probe: low free space on {:?}: {} bytes",
                     usb_path, t.free_bytes
+                );
+            }
+        }
+
+        // An incremental rule on a filesystem without hard links (FAT32, exFAT)
+        // copies every snapshot in full: say so once, whether the answer comes
+        // from the smart probe or from a direct test.
+        if device_config.backup_rules.iter().any(|r| r.incremental) {
+            let hard_links = match &tuning {
+                Some(t) => t.hard_links,
+                None => crate::sync::link::supports_hardlinks(&usb_path),
+            };
+            if !hard_links {
+                warn!(
+                    "Target {:?} does not support hard links: incremental snapshots will copy every file instead of linking it",
+                    usb_path
                 );
             }
         }
