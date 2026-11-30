@@ -9,7 +9,25 @@ RestartSec=5
 TimeoutStopSec=60
 Environment=RUST_LOG=info
 SyslogIdentifier=usbackup
+
+# Sandbox. ProtectSystem=full keeps /usr, /boot and /etc read-only while
+# leaving $HOME (sources, logs, post-backup scripts) and /run/media (the
+# mounted key) writable; ProtectHome is deliberately not set for the same
+# reason. ProtectSystem=strict would also make /run/user read-only, which
+# breaks the D-Bus socket used to talk to udisks.
 NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+UMask=0077
 
 [Install]
 WantedBy=default.target

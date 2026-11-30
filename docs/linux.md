@@ -58,6 +58,15 @@ systemctl --user status usbackup.service
   block device node.
 - **Incremental snapshots** — fully supported (hard-link versioning with a
   `latest` symlink).
+- **Service sandbox** — the systemd user unit runs with `NoNewPrivileges`,
+  `PrivateTmp`, `ProtectSystem=full`, kernel tunables/modules/control groups
+  and the clock protected, `RestrictSUIDSGID`, `RestrictNamespaces`,
+  `RestrictRealtime`, `LockPersonality` and `UMask=0077`. `ProtectHome` is
+  deliberately **not** set and `ProtectSystem` is `full` rather than `strict`:
+  sources, logs and post-backup scripts live in `$HOME`, and `strict` would
+  also make `/run/user` read-only, which breaks the D-Bus socket used to ask
+  `udisks` to mount and unmount the key. Check with
+  `systemd-analyze security --user usbackup.service`.
 - **Verify / restore** — `usbackup verify` and `usbackup restore` work
   offline against a mounted key and only read it; restore writes to a local
   folder, never to the key.

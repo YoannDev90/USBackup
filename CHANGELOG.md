@@ -45,6 +45,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **No more half-full keys** — a run whose plan does not fit in the
   destination's free space is refused before the first write, and a snapshot
   that would not fit leaves no empty directory behind.
+- **Hardened systemd unit** — the user service now runs with
+  `PrivateTmp`, `ProtectSystem=full`, protected kernel interfaces, restricted
+  namespaces and `UMask=0077`.
 - **Cross-process lock** — two processes (daemon + `--once` timer) can no
   longer back up the same key at the same time.
 - **Type changes converge** — a file replaced by a directory, or the reverse,
