@@ -233,12 +233,7 @@ impl SyncEngine {
     /// excluded destination-only entry is never removed — matching rsync's
     /// behaviour of protecting excluded files on the receiver.
     pub fn plan(&self, src_root: &Path, dst_root: &Path, prune: bool) -> Result<Vec<PlanItem>> {
-        let src_index = scan(src_root)?;
-        let dst_index = if dst_root.exists() {
-            scan(dst_root)?
-        } else {
-            TreeIndex::default()
-        };
+        let (src_index, dst_index) = Self::scan_both(src_root, dst_root)?;
         let mut plan = compare(&src_index, &dst_index, prune);
 
         // A directory that contains an excluded or protected entry must not be
@@ -449,6 +444,32 @@ impl SyncEngine {
     #[cfg(not(target_os = "linux"))]
     fn flush_volume(&self, pool: &rayon::ThreadPool, plan: &[PlanItem], dst_root: &Path) {
         self.flush_tree(pool, plan, dst_root);
+    }
+
+    /// Scan source and destination at the same time: they are independent
+    /// trees and a scan is pure `stat` work, so the second one costs nothing
+    /// extra. This halves the common "nothing changed" run, where the two
+    /// scans are most of the time spent.
+    fn scan_both(src_root: &Path, dst_root: &Path) -> Result<(TreeIndex, TreeIndex)> {
+        let dst_exists = dst_root.exists();
+        std::thread::scope(|scope| {
+            let src = scope.spawn(|| scan(src_root));
+            let dst = scope.spawn(|| {
+                if dst_exists {
+                    scan(dst_root)
+                } else {
+                    Ok(TreeIndex::default())
+                }
+            });
+
+            let src = src
+                .join()
+                .map_err(|_| SyncError::io(src_root, io::Error::other("source scan panicked")))?;
+            let dst = dst.join().map_err(|_| {
+                SyncError::io(dst_root, io::Error::other("destination scan panicked"))
+            })?;
+            Ok((src?, dst?))
+        })
     }
 
     /// Classify a plan item: only a `Copy` at/above the threshold is `Bulk`.
@@ -932,6 +953,37 @@ mod tests {
         // 4 files + 2 directories, plus the seeded symlink on unix.
         let expected = if cfg!(unix) { 7 } else { 6 };
         assert_eq!(stats.files_skipped, expected);
+    }
+
+    #[test]
+    fn plan_reads_both_trees_even_when_the_destination_is_missing() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        seed_source(&src).unwrap();
+
+        // Missing destination: everything is new, and nothing fails.
+        let plan = SyncEngine::default().plan(&src, &dst, false).unwrap();
+        assert_eq!(
+            plan.iter().filter(|i| i.action == Action::Copy).count(),
+            4,
+            "every file of a fresh destination must be planned"
+        );
+        assert!(plan.iter().all(|i| i.action != Action::Remove));
+
+        // Second plan against the tree the first one produced holds nothing
+        // to do: the unchanged entries are `Skip`s, never copies.
+        SyncEngine::default().run(&src, &dst, false).unwrap();
+        let again = SyncEngine::default().plan(&src, &dst, true).unwrap();
+        let pending: Vec<_> = again
+            .iter()
+            .filter(|i| i.action != Action::Skip)
+            .map(|i| i.rel_path.clone())
+            .collect();
+        assert!(
+            pending.is_empty(),
+            "an in-sync tree must plan nothing: {pending:?}"
+        );
     }
 
     #[test]
