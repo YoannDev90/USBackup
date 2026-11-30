@@ -48,9 +48,21 @@ pub(crate) fn try_acquire_in(dir: &Path, key: &str) -> io::Result<Option<RunLock
         .open(&path)?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(RunLock { _file: file })),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) if is_already_locked(&e) => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Whether a failed `try_lock_exclusive` means "someone else holds it".
+///
+/// Unix reports `EWOULDBLOCK`; Windows reports `ERROR_LOCK_VIOLATION` (33) or
+/// `ERROR_SHARING_VIOLATION` (32) with an uncategorized kind, so matching only
+/// on `WouldBlock` made the lock silently useless on Windows.
+fn is_already_locked(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33))
 }
 
 #[cfg(test)]
@@ -71,6 +83,20 @@ mod tests {
         let dir = tempdir().unwrap();
         let _a = try_acquire_in(dir.path(), "AAAA-1111").unwrap().unwrap();
         assert!(try_acquire_in(dir.path(), "BBBB-2222").unwrap().is_some());
+    }
+
+    #[test]
+    fn windows_lock_violations_count_as_held() {
+        let held = io::Error::from_raw_os_error(33);
+        let sharing = io::Error::from_raw_os_error(32);
+        let denied = io::Error::from_raw_os_error(2);
+
+        assert_eq!(is_already_locked(&held), cfg!(windows));
+        assert_eq!(is_already_locked(&sharing), cfg!(windows));
+        assert!(!is_already_locked(&denied));
+        assert!(is_already_locked(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
     }
 
     #[test]
