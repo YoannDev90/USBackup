@@ -5,6 +5,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.1] — 2026-11-30
+
 ### Fixed
 
 - **A run finds the key instead of waiting 30 s** — the mount lookup compared
@@ -353,7 +355,8 @@ correctness, security hardening, headless operation, and a proper CLI.
 - Interactive device whitelisting wizard.
 - Post-backup actions (script / unmount).
 
-[Unreleased]: https://github.com/YoannDev90/USBackup/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/YoannDev90/USBackup/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/YoannDev90/USBackup/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/YoannDev90/USBackup/compare/v1.0.0...v2.0.0
 [0.1.0]: https://github.com/YoannDev90/USBackup/compare/v0.0.2...v0.1.0
 [0.0.2]: https://github.com/YoannDev90/USBackup/compare/v0.0.1...v0.0.2
