@@ -91,6 +91,17 @@ pub async fn trigger_backup_by_uuid(vid: u16, pid: u16, uuid: &str) -> Option<De
                 conf.backup_rules.len(),
                 conf.signature.as_deref().unwrap_or("<none>")
             );
+            if main_config.secret_key.is_empty() {
+                error!(
+                    "Refusing to verify {:?}: the local config has no secret key (corrupt or unreadable)",
+                    mount_point
+                );
+                notifications::notify_backup_error(
+                    &conf.name,
+                    "Local configuration is missing its secret key; backup cancelled.",
+                );
+                return None;
+            }
             if crate::storage::verify_signature(&conf, &main_config.secret_key) {
                 info!("Local config loaded and verified from {:?}", mount_point);
                 let mut conf = conf;

@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct AppConfig {
+    /// HMAC key. `default` lets an older/hand-edited config without the field
+    /// parse; an empty key is rejected by `sign_config`/`verify_signature`.
+    #[serde(default)]
     pub secret_key: String,
     /// Devices whose backups run automatically (Whitelist).
     #[serde(default)]

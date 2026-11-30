@@ -6,6 +6,7 @@ use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// A device seen by the daemon without an interactive TTY. Stored so the
@@ -63,7 +64,7 @@ pub fn save_pending(list: &[PendingDevice]) {
         pending: list.to_vec(),
     };
     if let Ok(content) = toml::to_string_pretty(&file) {
-        let _ = fs::write(path, content);
+        let _ = write_atomic(&path, content.as_bytes(), None);
     }
 }
 
@@ -149,16 +150,58 @@ fn generate_default_config() -> AppConfig {
     config
 }
 
+/// Write `content` to `path` atomically: temp file in the same directory,
+/// fsync, rename over the target, then fsync the directory.
+///
+/// Renaming over a symlink replaces the link itself instead of writing through
+/// it, so a malicious USB key cannot redirect a config write to a host file.
+/// `mode` is applied at creation time on Unix (no window with wider
+/// permissions).
+fn write_atomic(path: &Path, content: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}-{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        stamp
+    ));
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let mut file = options.open(&tmp)?;
+    if let Err(e) = file.write_all(content).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    if let Ok(directory) = fs::File::open(dir) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
 pub fn save_config(config: &AppConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let path = get_config_path();
     let content = toml::to_string_pretty(config)?;
-    fs::write(&path, content)?;
     // The file contains the HMAC secret key: owner-read/write only.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    write_atomic(&path, content.as_bytes(), Some(0o600))?;
     Ok(())
 }
 
@@ -199,6 +242,11 @@ pub fn canonical_form(config: &DeviceConfig) -> String {
 }
 
 pub fn sign_config(config: &mut DeviceConfig, secret_key: &str) {
+    // An empty key would make HMAC trivially forgeable; refuse to sign.
+    if secret_key.is_empty() {
+        config.signature = None;
+        return;
+    }
     let mut config_for_signing = config.clone();
     config_for_signing.signature = None; // Never sign the signature itself
     let serialized = canonical_form(&config_for_signing);
@@ -212,6 +260,11 @@ pub fn sign_config(config: &mut DeviceConfig, secret_key: &str) {
 }
 
 pub fn verify_signature(config: &DeviceConfig, secret_key: &str) -> bool {
+    // Never accept a signature made with an empty key (e.g. a corrupt config
+    // fell back to AppConfig::default()).
+    if secret_key.is_empty() {
+        return false;
+    }
     let signature_to_check = match &config.signature {
         Some(s) => s,
         None => return false,
@@ -236,14 +289,13 @@ pub fn verify_signature(config: &DeviceConfig, secret_key: &str) -> bool {
 
 pub fn load_device_config(mount_point: &Path) -> Option<DeviceConfig> {
     let config_path = mount_point.join(".usbackup.toml");
-    if config_path.exists() {
-        match fs::read_to_string(config_path) {
-            Ok(content) => toml::from_str(&content).ok(),
-            Err(_) => None,
-        }
-    } else {
-        None
+    // A symlink here could point at a host file; only read a real file.
+    let metadata = fs::symlink_metadata(&config_path).ok()?;
+    if metadata.is_symlink() || !metadata.is_file() {
+        return None;
     }
+    let content = fs::read_to_string(&config_path).ok()?;
+    toml::from_str(&content).ok()
 }
 
 pub fn save_device_config(
@@ -252,7 +304,7 @@ pub fn save_device_config(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config_path = mount_point.join(".usbackup.toml");
     let content = toml::to_string_pretty(config)?;
-    fs::write(config_path, content)?;
+    write_atomic(&config_path, content.as_bytes(), None)?;
     Ok(())
 }
 
@@ -375,5 +427,74 @@ mod tests {
         let back: Wrapper = toml::from_str(&s).unwrap();
         assert_eq!(back.pending[0].uuid, "X");
         assert_eq!(back.pending[0].vendor_id, 1);
+    }
+
+    #[test]
+    fn empty_secret_key_never_signs_or_verifies() {
+        let mut config = sample_config();
+        sign_config(&mut config, "");
+        assert!(config.signature.is_none(), "must not sign with an empty key");
+        assert!(!verify_signature(&config, ""));
+
+        sign_config(&mut config, "real-key");
+        assert!(verify_signature(&config, "real-key"));
+        assert!(
+            !verify_signature(&config, ""),
+            "an empty key must never validate a signature"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_device_config_replaces_a_symlink_instead_of_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("host-file.toml");
+        fs::write(&target, "must not change").unwrap();
+        let mount = dir.path().join("usb");
+        fs::create_dir_all(&mount).unwrap();
+        std::os::unix::fs::symlink(&target, mount.join(".usbackup.toml")).unwrap();
+
+        save_device_config(&mount, &sample_config()).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "must not change");
+        assert!(
+            !fs::symlink_metadata(mount.join(".usbackup.toml"))
+                .unwrap()
+                .is_symlink(),
+            "the symlink must be replaced by a regular file"
+        );
+        let loaded = load_device_config(&mount).expect("config readable");
+        assert_eq!(loaded.name, "Test Key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_device_config_ignores_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.toml");
+        let mut conf = sample_config();
+        sign_config(&mut conf, "k");
+        fs::write(&target, toml::to_string_pretty(&conf).unwrap()).unwrap();
+        let mount = dir.path().join("usb");
+        fs::create_dir_all(&mount).unwrap();
+        std::os::unix::fs::symlink(&target, mount.join(".usbackup.toml")).unwrap();
+
+        assert!(load_device_config(&mount).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_replaces_and_sets_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.toml");
+        fs::write(&path, "old").unwrap();
+
+        write_atomic(&path, b"new", Some(0o600)).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
