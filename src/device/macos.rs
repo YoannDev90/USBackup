@@ -339,8 +339,20 @@ pub fn is_removable_mount(mount_point: &str) -> bool {
 }
 
 /// sysinfo reports BSD disk names (disk2s1 -> /dev/disk2s1).
+/// Device node for a disk name. sysinfo reports the mounted spec, which is
+/// already `/dev/disk2s1`, so the prefix is added only when it is missing.
 pub fn to_devnode(name: &str) -> String {
-    format!("/dev/{}", name)
+    if name.starts_with("/dev/") {
+        name.to_string()
+    } else {
+        format!("/dev/{}", name)
+    }
+}
+
+/// macOS has no `/proc`: [`crate::device::mount_point_of`] falls back to the
+/// sysinfo disk list.
+pub fn native_mount_point(_devnode: &str) -> Option<std::path::PathBuf> {
+    None
 }
 
 #[cfg(test)]

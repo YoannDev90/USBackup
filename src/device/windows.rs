@@ -180,6 +180,12 @@ pub fn to_devnode(name: &str) -> String {
     name.to_string()
 }
 
+/// Windows resolves volumes through the sysinfo disk list; there is no
+/// `/proc`-style table to read.
+pub fn native_mount_point(_devnode: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
 pub async fn unmount_by_mount_point(mount_point: &Path) -> bool {
     debug!(
         "device: Windows unmount is not implemented yet ({:?} stays mounted)",

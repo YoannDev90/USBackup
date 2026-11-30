@@ -23,6 +23,10 @@ pub use windows::*;
 /// mounted, if anywhere. System and home mounts are ignored so a lookup can
 /// never resolve to the running system's root partition.
 pub fn mount_point_of(devnode: &str) -> Option<std::path::PathBuf> {
+    if let Some(mount) = native_mount_point(devnode) {
+        return Some(mount);
+    }
+    let want = to_devnode(devnode);
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
         .iter()
@@ -35,9 +39,19 @@ pub fn mount_point_of(devnode: &str) -> Option<std::path::PathBuf> {
             {
                 return false;
             }
-            to_devnode(&d.name().to_string_lossy()) == devnode
+            to_devnode(&d.name().to_string_lossy()) == want
         })
         .map(|d| d.mount_point().to_path_buf())
+}
+
+/// Whether one of `parts` belongs to the USB device `vid:pid`.
+///
+/// The hotplug stream reports every USB device — webcams, keyboards, hubs —
+/// but only a device that exposes a partition can hold a backup.
+pub fn has_partition_for(vid: u16, pid: u16, parts: &[UsbPartition]) -> bool {
+    parts
+        .iter()
+        .any(|p| p.vendor_id == Some(vid) && p.product_id == Some(pid))
 }
 
 /// Whether this backend can unmount a volume after a backup.
@@ -120,6 +134,15 @@ mod tests {
     fn uuid_match_rejects_another_key() {
         assert!(!part(Some("BBBB"), Some(1), Some(2)).matches(Some("AAAA"), Some(1), Some(2)));
         assert!(!part(Some("AAAA"), Some(9), Some(2)).matches(Some("AAAA"), Some(1), Some(2)));
+    }
+
+    #[test]
+    fn storage_filter_ignores_non_storage_devices() {
+        let parts = vec![part(Some("AAAA"), Some(0x0781), Some(0x55c5))];
+        assert!(super::has_partition_for(0x0781, 0x55c5, &parts));
+        // A webcam on the same bus exposes no partition.
+        assert!(!super::has_partition_for(0x30c9, 0x0069, &parts));
+        assert!(!super::has_partition_for(0x0781, 0x55c5, &[]));
     }
 
     #[test]

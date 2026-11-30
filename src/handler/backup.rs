@@ -1,4 +1,4 @@
-use crate::device::{find_usb_partitions, mount_partition, to_devnode};
+use crate::device::{find_usb_partitions, mount_partition};
 use crate::models::device::BackupRule;
 use crate::models::device::DeviceConfig;
 use crate::notifications;
@@ -10,7 +10,6 @@ use log::{debug, error, info, warn};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use sysinfo::Disks;
 use tokio::process::Command as TokioCommand;
 
 // Keep this public if you plan to call it elsewhere,
@@ -66,21 +65,9 @@ pub async fn trigger_backup_by_uuid(
             }
             // Locate where it is mounted. Only the partition we just mounted
             // is accepted: another key mounted under /media must not win.
-            let disks = Disks::new_with_refreshed_list();
-            if let Some(d) = disks.iter().find(|d| {
-                let mount = d.mount_point().to_string_lossy();
-                // Strict filter: ignore system and home partitions
-                if mount == "/"
-                    || mount.starts_with("/boot")
-                    || mount.starts_with("/home")
-                    || mount.starts_with("/run/user")
-                {
-                    return false;
-                }
-                to_devnode(&d.name().to_string_lossy()) == part.devnode
-            }) {
-                debug!("Found mount point: {:?}", d.mount_point());
-                found_mount_point = Some(d.mount_point().to_path_buf());
+            if let Some(mount_point) = crate::device::mount_point_of(&part.devnode) {
+                debug!("Found mount point: {:?}", mount_point);
+                found_mount_point = Some(mount_point);
                 break;
             }
         }
@@ -220,15 +207,6 @@ async fn inner_trigger_backup(
             let config_uuid = device_config.uuid.as_deref();
             let config_vid = (device_config.vendor_id != 0).then_some(device_config.vendor_id);
             let config_pid = (device_config.product_id != 0).then_some(device_config.product_id);
-            for part in &usb_parts {
-                if part.matches(config_uuid, config_vid, config_pid)
-                    && mount_partition(&part.devnode).await
-                {
-                    info!("Mount successful for {}", part.devnode);
-                }
-            }
-
-            let disks = Disks::new_with_refreshed_list();
 
             // Additional debug: show lsblk output during the attempt
             if attempts % 5 == 0 {
@@ -242,29 +220,25 @@ async fn inner_trigger_backup(
                 }
             }
 
-            for disk in &disks {
-                let name = disk.name().to_string_lossy();
-                let mount_point = disk.mount_point().to_string_lossy();
-                let file_system = disk.file_system().to_string_lossy();
+            for part in &usb_parts {
+                if !part.matches(config_uuid, config_vid, config_pid) {
+                    continue;
+                }
+                if mount_partition(&part.devnode).await {
+                    info!("Mount successful for {}", part.devnode);
+                }
 
-                debug!(
-                    "[Attempt {}] Disk found: {} | Mount: {} | FS: {}",
-                    attempts + 1,
-                    name,
-                    mount_point,
-                    file_system
-                );
-
-                // Correlate the mounted disk with the exact udev partition
+                // Correlate the mounted volume with the exact udev partition
                 // recorded in the config. No name or "removable" fallback: with
                 // two keys plugged in it can select the wrong one.
-                let disk_devnode = to_devnode(&name);
-                let matches = usb_parts.iter().any(|p| {
-                    p.matches(config_uuid, config_vid, config_pid) && p.devnode == disk_devnode
-                });
-
-                if matches {
-                    found_mount_point = Some(disk.mount_point().to_path_buf());
+                if let Some(mount) = crate::device::mount_point_of(&part.devnode) {
+                    debug!(
+                        "[Attempt {}] {} is mounted on {:?}",
+                        attempts + 1,
+                        part.devnode,
+                        mount
+                    );
+                    found_mount_point = Some(mount);
                     break;
                 }
             }

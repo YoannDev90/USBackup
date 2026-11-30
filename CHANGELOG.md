@@ -5,6 +5,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A run finds the key instead of waiting 30 s** — the mount lookup compared
+  the device name from sysinfo (already `/dev/sda1`) with a second `/dev/`
+  prefix glued on, so it never matched and the run gave up with "unable to
+  mount". The lookup reads `/proc/self/mounts` directly on Linux and accepts
+  both forms of the name, so `verify` and `restore` find the volume too.
+- **A key plugged in before the agent starts is backed up** — the agent only
+  listened for hotplug events, so a key already in place was never seen. It
+  scans once at startup, before waiting for new events.
+- **Webcams and keyboards are ignored** — every USB device produced a
+  "Device detected" line and five seconds of UUID polling. Only devices that
+  expose a partition are considered, and `--once` now says when there is
+  nothing to do instead of exiting silently.
+
 ## [2.0.0] — 2026-11-30
 
 ### Removed

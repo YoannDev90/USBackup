@@ -357,6 +357,13 @@ async fn run_daemon(
 
     info!("USBackup service started. Waiting for devices...");
 
+    // The hotplug stream only reports *changes*: a key that was already
+    // plugged in when the agent started would never produce an event, and
+    // never be backed up. Handle those once before waiting for new ones.
+    for (vid, pid, product) in usb_storage_devices() {
+        handle_connected(vid, pid, product, false, dry_run).await;
+    }
+
     // A failure here is fatal: exiting 0 would tell the service manager the
     // daemon shut down cleanly and it would not restart it.
     let watch = nusb::watch_devices().map_err(|e| format!("Failed to watch USB devices: {}", e))?;
@@ -384,21 +391,50 @@ async fn run_daemon(
 /// `--once`: process the keys already plugged in, then exit. Useful for a
 /// systemd timer or cron, and for testing without a hotplug event.
 async fn run_once(dry_run: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use nusb::MaybeFuture;
-    let devices = nusb::list_devices()
-        .wait()
-        .map_err(|e| format!("Failed to list USB devices: {}", e))?;
-
-    let mut seen = std::collections::HashSet::new();
-    for device in devices {
-        let (vid, pid) = (device.vendor_id(), device.product_id());
-        if !seen.insert((vid, pid)) {
-            continue;
-        }
-        let product = device.product_string().unwrap_or("Unknown").to_string();
+    let devices = usb_storage_devices();
+    if devices.is_empty() {
+        info!("No USB storage device plugged in.");
+        return Ok(());
+    }
+    for (vid, pid, product) in devices {
         handle_connected(vid, pid, product, true, dry_run).await;
     }
     Ok(())
+}
+
+/// The plugged-in USB devices that expose a partition, as
+/// `(vendor_id, product_id, product)`.
+///
+/// Both the hotplug stream and `nusb::list_devices` report every USB device:
+/// webcams, keyboards and hubs have no partition and can never hold a backup,
+/// so they are filtered out here rather than after a five-second UUID lookup.
+fn usb_storage_devices() -> Vec<(u16, u16, String)> {
+    use nusb::MaybeFuture;
+
+    let parts = crate::device::find_usb_partitions();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let devices = match nusb::list_devices().wait() {
+        Ok(devices) => devices,
+        Err(e) => {
+            warn!("Failed to list USB devices: {}", e);
+            return Vec::new();
+        }
+    };
+    let mut out: Vec<(u16, u16, String)> = Vec::new();
+    for device in devices {
+        let (vid, pid) = (device.vendor_id(), device.product_id());
+        if !crate::device::has_partition_for(vid, pid, &parts) {
+            continue;
+        }
+        if out.iter().any(|(v, p, _)| *v == vid && *p == pid) {
+            continue;
+        }
+        let product = device.product_string().unwrap_or("Unknown").to_string();
+        out.push((vid, pid, product));
+    }
+    out
 }
 
 /// Handle one connected device. `wait` runs the backup inline (`--once`)
@@ -407,7 +443,6 @@ async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool, dry_r
     {
         let device_key = format!("{:04x}:{:04x}", vid, pid);
 
-        info!("[+] Device detected: {} ({})", product, device_key);
         debug!(
             "Hotplug details: vid=0x{:04x} pid=0x{:04x} product={:?}",
             vid, pid, product
@@ -425,6 +460,7 @@ async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool, dry_r
         // Find this device's UUID, correlating by VID/PID so we never
         // pick up a different plugged-in key.
         let mut device_uuid = None;
+        let mut saw_partition = false;
         for i in 0..5 {
             if i > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
@@ -444,6 +480,10 @@ async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool, dry_r
                     part.devnode, part.uuid, part.vendor_id, part.product_id, ids_match
                 );
                 if ids_match {
+                    if !saw_partition {
+                        saw_partition = true;
+                        info!("[+] Device detected: {} ({})", product, device_key);
+                    }
                     if let Some(u) = part.uuid {
                         device_uuid = Some(u);
                         break;
@@ -545,8 +585,14 @@ async fn handle_connected(vid: u16, pid: u16, product: String, wait: bool, dry_r
                 // New device without a TTY: record as pending + notify
                 handle_new_device_noninteractive(vid, pid, &product, &uuid);
             }
-        } else {
+        } else if saw_partition {
             warn!("Unable to extract UUID for device {}.", product);
+        } else {
+            // Webcam, keyboard, hub: nothing to back up.
+            debug!(
+                "{} ({}) exposes no USB partition; ignoring.",
+                product, device_key
+            );
         }
     }
 }

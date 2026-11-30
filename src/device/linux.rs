@@ -223,14 +223,62 @@ pub fn is_removable_mount(mount_point: &str) -> bool {
     mount_point.starts_with("/run/media/") || mount_point.starts_with("/media/")
 }
 
-/// Device node for a disk name as reported by sysinfo (sdb1 -> /dev/sdb1).
+/// Device node for a disk name. sysinfo reports the *spec* of
+/// `/proc/self/mounts`, which is already `/dev/sda1`; udev hands out
+/// `/dev/sda1` too. Both forms are accepted, so the prefix is added only when
+/// it is missing.
 pub fn to_devnode(name: &str) -> String {
-    format!("/dev/{}", name)
+    if name.starts_with("/dev/") {
+        name.to_string()
+    } else {
+        format!("/dev/{}", name)
+    }
+}
+
+/// Where `devnode` is mounted, read straight from `/proc/self/mounts`.
+///
+/// This is the authority on Linux: it holds the device that was actually
+/// mounted, whatever sysinfo decides to keep in its disk list.
+pub fn native_mount_point(devnode: &str) -> Option<std::path::PathBuf> {
+    let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+    parse_mount_point(&mounts, devnode)
+}
+
+fn parse_mount_point(mounts: &str, devnode: &str) -> Option<std::path::PathBuf> {
+    mounts.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let spec = fields.next()?;
+        let mount = unescape_mount_path(fields.next()?);
+        (spec == devnode).then(|| std::path::PathBuf::from(mount))
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::unescape_mount_path;
+    use super::{parse_mount_point, to_devnode, unescape_mount_path};
+
+    #[test]
+    fn devnode_prefix_is_added_once() {
+        assert_eq!(to_devnode("/dev/sda1"), "/dev/sda1");
+        assert_eq!(to_devnode("sda1"), "/dev/sda1");
+    }
+
+    #[test]
+    fn finds_the_mount_of_a_device() {
+        let mounts = "\
+overlay / overlay rw,relatime 0 0
+/dev/sda1 /run/media/u/MY\\040KEY vfat rw,nosuid 0 0
+/dev/sdb1 /media/u/other exfat rw 0 0";
+        assert_eq!(
+            parse_mount_point(mounts, "/dev/sda1"),
+            Some(std::path::PathBuf::from("/run/media/u/MY KEY"))
+        );
+        assert_eq!(
+            parse_mount_point(mounts, "/dev/sdb1"),
+            Some(std::path::PathBuf::from("/media/u/other"))
+        );
+        assert_eq!(parse_mount_point(mounts, "/dev/sdz1"), None);
+    }
 
     #[test]
     fn decodes_kernel_octal_escapes() {
