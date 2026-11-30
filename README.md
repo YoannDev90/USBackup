@@ -217,6 +217,9 @@ Commands (default = daemon):
                             runs the interactive backup wizard
   list-devices              List approved / ask-each-time / ignored /
                             pending devices
+  verify <uuid> [--snapshot <name|latest>]
+                            Re-hash a snapshot on the key and report files
+                            that are missing, corrupted or unexpected
   --once                    Back up the keys plugged in right now, then exit
   --dry-run                 Plan the run, report what would change, write nothing
   --install-service         Install and enable the background service
@@ -242,6 +245,8 @@ usbackup approve ABCD-1234            # approve a device queued by a headless ru
 usbackup approve ABCD-1234 --configure  # approve + launch the wizard now
 usbackup --once                       # one-shot run for a cron/timer job
 usbackup --once --dry-run -v          # show what a run would copy and remove
+usbackup verify ABCD-1234             # check the newest snapshot on the key
+usbackup verify ABCD-1234 --snapshot 2026-11-30_09-12-00
 usbackup --install-service            # set up the background service
 ```
 

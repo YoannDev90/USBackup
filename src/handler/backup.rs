@@ -776,7 +776,7 @@ fn find_local_gitignore(source_path: &str) -> Result<std::path::PathBuf, std::io
 /// root. Absolute prefixes, root and `.`/`..` components are dropped; `None`
 /// means the path would resolve to the device root itself (which a prune would
 /// empty).
-fn sanitize_dest(destination_path: &str) -> Option<String> {
+pub(crate) fn sanitize_dest(destination_path: &str) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for component in Path::new(destination_path).components() {
         if let std::path::Component::Normal(name) = component {

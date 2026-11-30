@@ -19,6 +19,27 @@ pub use macos::*;
 #[cfg(target_os = "windows")]
 pub use windows::*;
 
+/// Where the partition `devnode` (`/dev/sdb1`, `\\?\Volume{...}`) is
+/// mounted, if anywhere. System and home mounts are ignored so a lookup can
+/// never resolve to the running system's root partition.
+pub fn mount_point_of(devnode: &str) -> Option<std::path::PathBuf> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks
+        .iter()
+        .find(|d| {
+            let mount = d.mount_point().to_string_lossy();
+            if mount == "/"
+                || mount.starts_with("/boot")
+                || mount.starts_with("/home")
+                || mount.starts_with("/run/user")
+            {
+                return false;
+            }
+            to_devnode(&d.name().to_string_lossy()) == devnode
+        })
+        .map(|d| d.mount_point().to_path_buf())
+}
+
 /// Whether this backend can unmount a volume after a backup.
 #[cfg(windows)]
 pub const UNMOUNT_SUPPORTED: bool = false;

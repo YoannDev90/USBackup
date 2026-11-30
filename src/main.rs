@@ -29,6 +29,9 @@ Commands (default = daemon):
                             runs the interactive backup wizard
   list-devices              List approved / ask-each-time / ignored /
                             pending devices
+  verify <uuid> [--snapshot <name|latest>]
+                            Re-hash a snapshot on the key and report files
+                            that are missing, corrupted or unexpected
   --once                    Back up the keys plugged in right now, then exit
   --dry-run                 Plan the run and report what would change; write
                             nothing (combine with --once or the daemon)
@@ -97,6 +100,61 @@ fn cmd_list_devices() {
             "  {}  \"{}\"  (vid={:04x} pid={:04x})",
             p.uuid, p.product, p.vendor_id, p.product_id
         );
+    }
+}
+
+/// `usbackup verify <uuid> [--snapshot <name|latest>]`.
+///
+/// Read-only: it opens the snapshot's files, hashes them and reports. Exit
+/// status is 1 when anything is missing or corrupted, so a cron job or a
+/// monitoring script can act on it.
+async fn cmd_verify(args: &[String]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let uuid = args
+        .first()
+        .ok_or("usage: usbackup verify <uuid> [--snapshot <name|latest>]")?;
+    let mut snapshot = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--snapshot" => {
+                snapshot = args.get(i + 1).map(|s| s.as_str());
+                i += 2;
+            }
+            other => return Err(format!("unknown argument '{}' for verify", other).into()),
+        }
+    }
+
+    let reports = crate::handler::verify_device(uuid, snapshot)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+
+    let mut all_ok = true;
+    for r in &reports {
+        println!(
+            "{}: {} file(s) checked, {} missing, {} corrupted, {} unexpected",
+            r.snapshot,
+            r.checked,
+            r.missing.len(),
+            r.mismatched.len(),
+            r.extra.len()
+        );
+        for path in &r.missing {
+            println!("  MISSING    {}", path);
+        }
+        for path in &r.mismatched {
+            println!("  CORRUPTED  {}", path);
+        }
+        for path in &r.extra {
+            println!("  UNEXPECTED {}", path);
+        }
+        all_ok &= r.ok();
+    }
+
+    if all_ok {
+        println!("OK");
+        Ok(())
+    } else {
+        std::process::exit(1);
     }
 }
 
@@ -476,6 +534,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         Some("--install-service") => service::install(),
         Some("approve") => cmd_approve(&rest[1..]).await,
+        Some("verify") => cmd_verify(&rest[1..]).await,
         Some("list-devices") => {
             cmd_list_devices();
             Ok(())
