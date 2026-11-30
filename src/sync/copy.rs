@@ -21,8 +21,46 @@ use crate::sync::error::{Result, SyncError};
 use crate::sync::meta;
 use std::fs::File;
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Accessibility hints for the copy loop.
+///
+/// A backup reads each source file once and never again, so telling the kernel
+/// that lets it drop the pages behind the read instead of evicting something
+/// useful; marking the write stream sequential lets writeback start earlier
+/// and keeps a multi-gigabyte copy from ending in one long flush. Both are
+/// advisory: they change performance, never correctness, and are ignored by
+/// filesystems that do not care.
+#[cfg(target_os = "linux")]
+mod advice {
+    use super::{AsRawFd, RawFd};
+
+    const POSIX_FADV_SEQUENTIAL: i32 = 2;
+    const POSIX_FADV_DONTNEED: i32 = 4;
+
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+
+    fn advise(fd: RawFd, hint: i32) {
+        // SAFETY: the descriptor is open for the duration of the call and the
+        // hint is one of the POSIX constants above.
+        unsafe {
+            posix_fadvise(fd, 0, 0, hint);
+        }
+    }
+
+    pub fn sequential(file: &std::fs::File) {
+        advise(file.as_raw_fd(), POSIX_FADV_SEQUENTIAL);
+    }
+
+    pub fn drop_cache(file: &std::fs::File) {
+        advise(file.as_raw_fd(), POSIX_FADV_DONTNEED);
+    }
+}
 
 /// Default scratch buffer for `Bulk` copies (design §7.3).
 pub const BULK_BUFFER: usize = 1024 * 1024; // 1 MiB
@@ -67,10 +105,14 @@ pub fn is_temp_file(path: &Path) -> bool {
 /// so a failed copy leaves no litter.
 pub fn copy_file_atomic(src: &Path, dst: &Path, buf: &mut [u8]) -> Result<u64> {
     let mut reader = File::open(src).map_err(|e| SyncError::io(src, e))?;
+    #[cfg(target_os = "linux")]
+    advice::sequential(&reader);
     let temp = temp_path(dst);
 
     let written = (|| -> Result<u64> {
         let mut writer = File::create(&temp).map_err(|e| SyncError::io(&temp, e))?;
+        #[cfg(target_os = "linux")]
+        advice::sequential(&writer);
         let mut total: u64 = 0;
 
         loop {
@@ -84,9 +126,17 @@ pub fn copy_file_atomic(src: &Path, dst: &Path, buf: &mut [u8]) -> Result<u64> {
             total += n as u64;
         }
 
-        // No per-file fsync: the engine runs one batched flush at the end of
-        // the run, so a slow USB key does not serialize the copy pool.
-        // Atomically move the temp into place.
+        // A big source has just filled the page cache with data nothing will
+        // read again before the key is unplugged; small files are cheap enough
+        // that the extra syscall is not worth it.
+        #[cfg(target_os = "linux")]
+        if total >= BULK_BUFFER as u64 {
+            advice::drop_cache(&reader);
+        }
+
+        // No per-file fsync: the engine flushes once at the end of the run
+        // (see `SyncEngine::durability`), so a slow key does not serialize the
+        // copy pool. Atomically move the temp into place.
         rename_into_place(&temp, dst).map_err(|e| SyncError::io(dst, e))?;
 
         // Preserve mtime/permissions. A failure here does not undo the copy.
