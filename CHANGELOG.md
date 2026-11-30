@@ -5,6 +5,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- **Unreachable engine modules** — the chunker, Rabin-Karp delta, LZ4
+  compressor, copy pipeline and sparse-file helpers were never wired into
+  the engine (about 2,100 lines plus the `lz4_flex` dependency). Removed so
+  the engine only contains code that runs.
+
 ### Changed
 
 - **The native sync engine is the only backend** — `rsync` is no longer

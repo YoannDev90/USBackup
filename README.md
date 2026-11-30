@@ -182,8 +182,6 @@ directory, at the end of the run.
   bounded parallelism with separate metadata and bulk-I/O pools.
 - **Snapshots** — incremental hard-link snapshots with retention, or a plain
   mirror. Symlinks are preserved as-is and never dereferenced.
-- **Delta** — optional Rabin-Karp rolling-hash delta for large files
-  (off by default).
 - **Portable** — no `unsafe`, no C dependencies; cross-compiles to Linux,
   macOS and Windows.
 
