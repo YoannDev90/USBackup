@@ -7,6 +7,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **The bar moves from the first second** — the walk of the source used to be
+  silent, so a run showed nothing until the first file was copied. It now
+  reports itself: a spinner, the files seen so far, and an estimate taken from
+  the previous snapshot's file count (the same folder, so a good one, and the
+  only number available without walking the tree twice). No percentage during
+  that pass: what the copy will cost is not known yet, so the bar switches to a
+  spinner and comes back determinate for the copy and the index.
+
 - **The progress bar now covers the whole snapshot run** — the copy reached
   100 % and then the hashing pass re-read every new file off the key in
   silence, which on a big folder looks like a hang. Both passes now share one

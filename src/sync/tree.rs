@@ -120,7 +120,18 @@ impl TreeIndex {
 /// traversed. Hidden files are included; filtering by exclude patterns happens
 /// later in [`crate::sync::filter`].
 pub fn scan(root: &Path) -> Result<TreeIndex> {
+    scan_with(root, |_| {})
+}
+
+/// [`scan`], reporting how many non-directory entries have been seen so far.
+///
+/// The callback runs on the scanning thread and is meant to be cheap: the
+/// caller throttles it. It counts the same things the manifest does (files and
+/// symlinks, not directories), so its count can be compared with the previous
+/// snapshot's `files`.
+pub fn scan_with<F: FnMut(u64)>(root: &Path, mut on_progress: F) -> Result<TreeIndex> {
     let mut index = TreeIndex::new();
+    let mut seen: u64 = 0;
 
     // `follow_links(false)` is the default but we set it explicitly: it is the
     // load-bearing setting that keeps symlinks as entries rather than expanding
@@ -182,8 +193,20 @@ pub fn scan(root: &Path) -> Result<TreeIndex> {
             is_symlink,
             link_target,
         });
+
+        if !is_dir {
+            seen += 1;
+            // Every entry would mean a callback per file, which costs more
+            // than the stat it follows.
+            if seen % 256 == 0 {
+                on_progress(seen);
+            }
+        }
     }
 
+    if seen % 256 != 0 {
+        on_progress(seen);
+    }
     Ok(index)
 }
 
@@ -201,6 +224,21 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn scan_with_reports_the_file_count_it_ends_on() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        for i in 0..5 {
+            fs::write(dir.path().join(format!("a/b/f{i}.txt")), b"x").unwrap();
+        }
+        let mut seen = Vec::new();
+        let idx = scan_with(dir.path(), |n| seen.push(n)).unwrap();
+
+        assert_eq!(seen.last().copied(), Some(5), "directories are not counted");
+        assert_eq!(idx.iter().filter(|e| !e.is_dir).count(), 5);
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "counts only grow");
+    }
 
     #[test]
     fn scan_indexes_nested_files() {

@@ -640,25 +640,58 @@ pub(crate) fn run_engine_sync(
     let filter = filter_builder.build();
 
     let src = Path::new(&rule.source_path);
-    // The bar is shared by both branches. A snapshot reports its copy and its
-    // hashing pass on one scale; the message names the pass and counts that
-    // pass's own files, since the same file is counted once per pass.
+    // The bar is shared by both branches. A snapshot reports its scan, its copy
+    // and its hashing pass on one bar; the message names the pass and counts
+    // that pass's own files, since the same file is counted once per pass.
     let bar = {
         let label = src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| src.display().to_string());
         let progress = progress.clone();
+        // The scan has no percentage to give: what the copy will cost is still
+        // unknown, so the bar drops to a spinner and the counter carries the
+        // movement. Swapping back is what makes the bar determinate again.
+        let full_style = progress.style();
+        let scan_style =
+            indicatif::ProgressStyle::with_template("{spinner:.green} [{elapsed_precise}] {msg}")
+                .unwrap_or_else(|_| full_style.clone());
+        let scanning = std::sync::atomic::AtomicBool::new(false);
         std::sync::Arc::new(move |p: &crate::sync::Progress| {
-            progress.set_position(p.percent());
+            use std::sync::atomic::Ordering;
+            if p.phase == crate::sync::Phase::Scan {
+                if !scanning.swap(true, Ordering::Relaxed) {
+                    progress.set_style(scan_style.clone());
+                }
+                let message = if p.phase_total == 0 {
+                    format!("{} · scanning {} files", label, p.phase_done)
+                } else {
+                    format!(
+                        "{} · scanning {} / ≈{} files",
+                        label, p.phase_done, p.phase_total
+                    )
+                };
+                progress.set_message(message);
+                // Nothing moves the bar itself during the scan, so the spinner
+                // needs an explicit tick to prove the run is alive.
+                progress.tick();
+                return;
+            }
+            if scanning.swap(false, Ordering::Relaxed) {
+                progress.set_style(full_style.clone());
+            }
             let verb = match p.phase {
+                crate::sync::Phase::Scan => "scanning",
                 crate::sync::Phase::Copy => "copying",
                 crate::sync::Phase::Index => "indexing",
             };
+            // Message first, then the position: one redraw with both, instead
+            // of a frame showing the new count next to the old percentage.
             progress.set_message(format!(
                 "{} · {} {} / {} files",
                 label, verb, p.phase_done, p.phase_total
             ));
+            progress.set_position(p.percent());
         })
     };
     if rule.incremental {

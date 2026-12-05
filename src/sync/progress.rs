@@ -12,6 +12,9 @@ use std::time::Duration;
 /// enough on a key to deserve its own label.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
+    /// Walking the source and the base snapshot: metadata only, and the only
+    /// phase whose size is not known when it starts.
+    Scan,
     #[default]
     Copy,
     Index,
@@ -40,7 +43,13 @@ impl Progress {
     /// Completion in the range `0..=100`. Falls back to the file ratio when
     /// no bytes are planned (symlink- or removal-only runs), and reports 100
     /// when there is nothing to do at all.
+    ///
+    /// A [`Phase::Scan`] event is always 0: the walk has no share of the run
+    /// yet, because what the copy will cost is not known until it ends.
     pub fn percent(&self) -> u64 {
+        if self.phase == Phase::Scan {
+            return 0;
+        }
         let percent = self
             .bytes_done
             .saturating_mul(100)
@@ -103,6 +112,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.percent(), 25);
+    }
+
+    #[test]
+    fn a_scan_event_has_no_percentage() {
+        let p = Progress {
+            phase: Phase::Scan,
+            phase_done: 500,
+            phase_total: 900,
+            ..Default::default()
+        };
+        assert_eq!(p.percent(), 0);
     }
 
     #[test]

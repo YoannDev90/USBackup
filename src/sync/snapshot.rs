@@ -62,7 +62,7 @@ use crate::sync::engine::{SyncEngine, PROGRESS_INTERVAL_MS};
 use crate::sync::error::{Result, SyncError};
 use crate::sync::filter::Filter;
 use crate::sync::progress::{Phase, Progress, Stats};
-use crate::sync::tree::{scan, EntryMeta, TreeIndex};
+use crate::sync::tree::{scan, scan_with, EntryMeta, TreeIndex};
 use chrono::{DateTime, Utc};
 use log::warn;
 use rayon::prelude::*;
@@ -323,6 +323,89 @@ impl RunTotals {
     }
 }
 
+/// At most one callback per [`PROGRESS_INTERVAL_MS`], plus the first one, so a
+/// 100k-file pass does not format 100k messages.
+struct Throttle {
+    started: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Throttle {
+    fn new() -> Self {
+        Throttle {
+            started: Instant::now(),
+            last_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn due(&self) -> bool {
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if last != u64::MAX && now.saturating_sub(last) < PROGRESS_INTERVAL_MS {
+            return false;
+        }
+        self.last_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+/// Reports the initial walk, so the bar shows something before the copy has
+/// anything to report. The total is the previous snapshot's file count: the
+/// same folder, so a good estimate, and the one number available without
+/// walking the tree twice.
+struct ScanSink<'a> {
+    sink: Option<&'a Sink>,
+    estimate: u64,
+    seen: AtomicU64,
+    throttle: Throttle,
+}
+
+impl<'a> ScanSink<'a> {
+    fn new(sink: Option<&'a Sink>, estimate: u64) -> Self {
+        ScanSink {
+            sink,
+            estimate,
+            seen: AtomicU64::new(0),
+            throttle: Throttle::new(),
+        }
+    }
+
+    fn advance(&self, seen: u64) {
+        self.seen.store(seen, Ordering::Relaxed);
+        if self.sink.is_some() && self.throttle.due() {
+            self.emit(seen);
+        }
+    }
+
+    /// Push the count the walk ended on, which the throttle may have skipped.
+    fn finish(&self) {
+        self.emit(self.seen.load(Ordering::Relaxed));
+    }
+
+    fn emit(&self, seen: u64) {
+        let Some(sink) = self.sink else { return };
+        (sink.0)(&Progress {
+            // No run totals yet: what the copy will cost is still unknown, so
+            // the caller must not read a percentage out of this.
+            files_done: 0,
+            files_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            phase_done: seen,
+            // Zero means "no estimate": a first snapshot has nothing to
+            // compare against, and the caller then prints the count alone.
+            phase_total: if self.estimate == 0 {
+                0
+            } else {
+                self.estimate.max(seen)
+            },
+            phase: Phase::Scan,
+            current_file: None,
+        });
+    }
+}
+
 /// Reports the hashing pass on the same bar as the copy, throttled like the
 /// engine so a 100k-file index does not format 100k messages.
 struct IndexSink<'a> {
@@ -330,8 +413,7 @@ struct IndexSink<'a> {
     totals: RunTotals,
     files: AtomicU64,
     bytes: AtomicU64,
-    started: Instant,
-    last_ms: AtomicU64,
+    throttle: Throttle,
 }
 
 impl<'a> IndexSink<'a> {
@@ -341,8 +423,7 @@ impl<'a> IndexSink<'a> {
             totals,
             files: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
-            started: Instant::now(),
-            last_ms: AtomicU64::new(u64::MAX),
+            throttle: Throttle::new(),
         }
     }
 
@@ -353,7 +434,7 @@ impl<'a> IndexSink<'a> {
         }
         let files = self.files.fetch_add(1, Ordering::Relaxed) + 1;
         let bytes = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
-        if self.due() {
+        if self.throttle.due() {
             self.emit(files, bytes);
         }
     }
@@ -379,17 +460,6 @@ impl<'a> IndexSink<'a> {
             phase: Phase::Index,
             current_file: None,
         });
-    }
-
-    fn due(&self) -> bool {
-        let now = self.started.elapsed().as_millis() as u64;
-        let last = self.last_ms.load(Ordering::Relaxed);
-        if last != u64::MAX && now.saturating_sub(last) < PROGRESS_INTERVAL_MS {
-            return false;
-        }
-        self.last_ms
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
     }
 }
 
@@ -696,13 +766,20 @@ impl SnapshotStore {
             .filter(|p| p.is_dir());
 
         // Source and base are independent trees that both only stat: walking
-        // them at the same time halves the wait on a cold cache.
+        // them at the same time halves the wait on a cold cache. Only the
+        // source is reported: it is what the user asked to back up, and the
+        // two walks overlap in time anyway.
+        let scan_sink = ScanSink::new(
+            self.progress.as_ref(),
+            manifest.snapshots.first().map(|e| e.files).unwrap_or(0),
+        );
         let (src_index, base_index) = std::thread::scope(|scope| {
             let base = scope.spawn(|| match &base_dir {
                 Some(d) => scan(d),
                 None => Ok(TreeIndex::default()),
             });
-            let src = scan(src_root);
+            let src = scan_with(src_root, |seen| scan_sink.advance(seen));
+            scan_sink.finish();
             let base = base.join().unwrap_or_else(|_| {
                 Err(SyncError::io(
                     base_dir.as_deref().unwrap_or(src_root),
@@ -1136,6 +1213,52 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// Runs one snapshot and returns every event its sink saw.
+    fn snapshot_events(root: &Path, src: &Path) -> Vec<crate::sync::Progress> {
+        let seen: Arc<std::sync::Mutex<Vec<crate::sync::Progress>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        SnapshotStore::new(root)
+            .with_progress(Arc::new(move |p: &crate::sync::Progress| {
+                sink.lock().unwrap().push(p.clone());
+            }))
+            .create_snapshot(src, &RetentionPolicy::default())
+            .unwrap();
+        let events = seen.lock().unwrap().clone();
+        events
+    }
+
+    /// The scan has no percentage to give, but it can say how far along it is
+    /// against what the same folder held last time.
+    #[test]
+    fn the_scan_reports_a_count_and_an_estimate_from_the_last_snapshot() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+
+        let first = snapshot_events(dir.path(), &src);
+        let scan: Vec<&crate::sync::Progress> =
+            first.iter().filter(|p| p.phase == Phase::Scan).collect();
+        assert!(!scan.is_empty(), "the walk must report");
+        assert!(
+            scan.iter().all(|p| p.phase_total == 0),
+            "no previous snapshot, so no estimate"
+        );
+        let counted = scan.last().unwrap().phase_done;
+        assert!(counted >= 3, "{:?}", scan.last());
+
+        let second = snapshot_events(dir.path(), &src);
+        let scan: Vec<&crate::sync::Progress> =
+            second.iter().filter(|p| p.phase == Phase::Scan).collect();
+        assert!(!scan.is_empty());
+        assert!(
+            scan.iter().all(|p| p.phase_total >= counted),
+            "the manifest's file count is the estimate: {:?}",
+            scan.last()
+        );
+        assert_eq!(scan.last().unwrap().phase_done, counted, "same folder");
+    }
+
     #[test]
     fn a_snapshot_reports_copy_progress() {
         let dir = tempdir().unwrap();
@@ -1186,8 +1309,18 @@ mod tests {
 
         let seen = seen.lock().unwrap();
         let phases: Vec<Phase> = seen.iter().map(|p| p.phase).collect();
-        assert_eq!(phases.first(), Some(&Phase::Copy), "{phases:?}");
+        assert_eq!(phases.first(), Some(&Phase::Scan), "{phases:?}");
         assert_eq!(phases.last(), Some(&Phase::Index), "{phases:?}");
+        // Scan, then copy, then index: never back to an earlier pass.
+        let rank = |p: Phase| match p {
+            Phase::Scan => 0,
+            Phase::Copy => 1,
+            Phase::Index => 2,
+        };
+        assert!(
+            phases.windows(2).all(|w| rank(w[0]) <= rank(w[1])),
+            "{phases:?}"
+        );
 
         let mut previous = 0;
         for p in seen.iter() {
