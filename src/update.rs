@@ -80,16 +80,34 @@ pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
         .ok_or_else(|| format!("SHA256SUMS has no entry for {asset}"))?;
     let actual = hex::encode(Sha256::digest(&bytes));
     if actual != expected {
-        return Err(format!("checksum mismatch for {asset}: expected {expected}, got {actual}").into());
+        return Err(
+            format!("checksum mismatch for {asset}: expected {expected}, got {actual}").into(),
+        );
     }
     println!("  ✓ checksum {actual}");
 
     let exe = std::env::current_exe()?;
     replace_binary(&exe, &bytes)?;
     println!("  ✓ installed {}", exe.display());
-    println!();
-    println!("Restart the agent to run the new build:");
-    println!("  systemctl --user restart usbackup");
+
+    // The service keeps the binary it started with, so a running agent has to
+    // be restarted to pick up the new one. Do it when it is running, and say
+    // what to do when it is not: an update that silently leaves the old build
+    // running is the worst of both.
+    match crate::service::restart_if_active() {
+        Ok(Some(command)) => println!("  ✓ agent restarted ({command})"),
+        Ok(None) => {
+            println!();
+            println!("No background service is running. Start the agent to use this build:");
+            println!("  usbackup");
+        }
+        Err(e) => {
+            println!();
+            println!("The agent is running and could not be restarted: {e}");
+            println!("Restart it by hand:");
+            println!("  {}", crate::service::RESTART_HINT);
+        }
+    }
     Ok(())
 }
 
@@ -98,8 +116,13 @@ pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
 /// The old binary is moved aside first, so a failed install leaves a working
 /// `usbackup` behind. On Windows the running executable cannot be deleted, but
 /// it can be renamed: the leftover `.old` file is replaced by the next update.
-fn replace_binary(exe: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let dir = exe.parent().ok_or("the binary path has no parent directory")?;
+fn replace_binary(
+    exe: &Path,
+    bytes: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let dir = exe
+        .parent()
+        .ok_or("the binary path has no parent directory")?;
     let name = exe
         .file_name()
         .ok_or("the binary path has no file name")?
@@ -166,13 +189,22 @@ mod tests {
 aaaa  usbackup-linux-amd64
 bbbb *usbackup-linux-arm64
 cccc  usbackup-macos-universal";
-        assert_eq!(parse_checksum(sums, "usbackup-linux-amd64").as_deref(), Some("aaaa"));
-        assert_eq!(parse_checksum(sums, "usbackup-linux-arm64").as_deref(), Some("bbbb"));
+        assert_eq!(
+            parse_checksum(sums, "usbackup-linux-amd64").as_deref(),
+            Some("aaaa")
+        );
+        assert_eq!(
+            parse_checksum(sums, "usbackup-linux-arm64").as_deref(),
+            Some("bbbb")
+        );
         assert_eq!(parse_checksum(sums, "usbackup-windows-x64.exe"), None);
     }
 
     #[test]
     fn a_platform_asset_exists() {
-        assert!(asset_name().is_some(), "supported build targets have an asset");
+        assert!(
+            asset_name().is_some(),
+            "supported build targets have an asset"
+        );
     }
 }

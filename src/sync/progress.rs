@@ -7,13 +7,31 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Which pass of a snapshot run a [`Progress`] describes. The copy writes the
+/// new files; the index pass then reads them back to hash them, which is slow
+/// enough on a key to deserve its own label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Copy,
+    Index,
+}
+
 /// A snapshot of run progress, emitted periodically and per completed file.
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
+    /// Progress across the whole run: a snapshot counts its copy and the
+    /// hashing pass that follows, so the bar never goes backwards between the
+    /// two. A plain mirror run is one phase, and these are its numbers.
     pub files_done: u64,
     pub files_total: u64,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    /// Progress within the current [`Phase`], for the message: "copying 12 of
+    /// 300" while the overall bar is at 40 %.
+    pub phase_done: u64,
+    pub phase_total: u64,
+    pub phase: Phase,
     /// The file currently being copied, if any.
     pub current_file: Option<PathBuf>,
 }
@@ -85,6 +103,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.percent(), 25);
+    }
+
+    #[test]
+    fn phase_defaults_to_copy() {
+        assert_eq!(Progress::default().phase, Phase::Copy);
     }
 
     #[test]

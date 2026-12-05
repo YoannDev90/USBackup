@@ -46,7 +46,7 @@ pub use error::{Result, SyncError};
 pub use link::{link_or_copy, LinkOutcome};
 pub use meta::{copy_metadata, set_mtime, PreservedMeta};
 pub use preflight::{check_plan, SpaceVerdict};
-pub use progress::{Progress, Stats};
+pub use progress::{Phase, Progress, Stats};
 pub use snapshot::{
     IndexLine, RetentionPolicy, SnapshotEntry, SnapshotManifest, SnapshotPreview, SnapshotReport,
     SnapshotStore,

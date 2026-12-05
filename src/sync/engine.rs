@@ -50,7 +50,7 @@ use crate::sync::durability::{sync_dir, sync_file_at, Durability};
 use crate::sync::error::{Result, SyncError};
 use crate::sync::filter::Filter;
 use crate::sync::link::{link_or_copy, LinkOutcome};
-use crate::sync::progress::{Progress, Stats};
+use crate::sync::progress::{Phase, Progress, Stats};
 use crate::sync::symlink::{create_symlink, recreate_symlink};
 use crate::sync::tree::{scan, TreeIndex};
 use rayon::prelude::*;
@@ -738,7 +738,7 @@ struct RunState {
 
 /// Minimum spacing between two progress callbacks. Fast enough for a smooth
 /// bar, slow enough that 100k files do not pay for 100k format + lock pairs.
-const PROGRESS_INTERVAL_MS: u64 = 100;
+pub(crate) const PROGRESS_INTERVAL_MS: u64 = 100;
 
 impl RunState {
     fn new(plan: &[PlanItem]) -> Self {
@@ -794,6 +794,9 @@ impl RunState {
             files_total: self.files_total.load(Ordering::Relaxed),
             bytes_done: self.bytes_done.load(Ordering::Relaxed),
             bytes_total: self.bytes_total.load(Ordering::Relaxed),
+            phase_done: self.files_done.load(Ordering::Relaxed),
+            phase_total: self.files_total.load(Ordering::Relaxed),
+            phase: Phase::Copy,
             current_file: None,
         }
     }

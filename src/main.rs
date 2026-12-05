@@ -48,7 +48,8 @@ Commands (default = daemon):
                             nothing (combine with --once or the daemon)
   --install-service         Install and enable the background service
   --update                  Download the latest release and replace this
-                            binary (checks its SHA256 first)
+                            binary (checks its SHA256 first), then restart
+                            the background service if it is running
   --help, -h                Show this help
   --version, -V             Show version
 

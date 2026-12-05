@@ -58,10 +58,10 @@
 //! survivor (one `hard_link`, else a copy) and its pointer is cleared first.
 
 use crate::sync::compare::{bytes_to_copy, classify, Action, PlanItem, Verdict};
-use crate::sync::engine::SyncEngine;
+use crate::sync::engine::{SyncEngine, PROGRESS_INTERVAL_MS};
 use crate::sync::error::{Result, SyncError};
 use crate::sync::filter::Filter;
-use crate::sync::progress::Stats;
+use crate::sync::progress::{Phase, Progress, Stats};
 use crate::sync::tree::{scan, EntryMeta, TreeIndex};
 use chrono::{DateTime, Utc};
 use log::warn;
@@ -71,7 +71,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Directory (under the backup root) that holds the manifest.
 pub const MANIFEST_DIR: &str = crate::sync::engine::SNAPSHOT_MANIFEST_DIR;
@@ -272,6 +274,125 @@ impl std::fmt::Debug for Sink {
     }
 }
 
+/// Actions the index records with a hash; a directory or a symlink has none.
+fn indexed(action: &Action) -> bool {
+    matches!(action, Action::Copy | Action::LinkOrCopy | Action::Pointer)
+}
+
+/// What one snapshot run costs, so the bar can cover both passes: the copy the
+/// engine does, then the hashing pass that reads the new files back off the
+/// key. Both totals are fixed before the copy starts, which is what keeps the
+/// bar from jumping backwards when the index pass begins.
+#[derive(Debug, Clone, Copy, Default)]
+struct RunTotals {
+    copy_files: u64,
+    copy_bytes: u64,
+    index_files: u64,
+    index_bytes: u64,
+}
+
+impl RunTotals {
+    /// `base_hashes` decides what the index pass will actually read: a linked
+    /// or pointed file inherits the base hash and costs nothing.
+    fn of(plan: &[PlanItem], base_hashes: &HashMap<PathBuf, u64>) -> Self {
+        let mut totals = RunTotals {
+            // Mirrors the engine's own counters, so the copy phase ends
+            // exactly where the index phase starts.
+            copy_files: plan
+                .iter()
+                .filter(|i| !matches!(i.action, Action::Skip | Action::CreateDir))
+                .count() as u64,
+            copy_bytes: bytes_to_copy(plan),
+            ..RunTotals::default()
+        };
+        for item in plan.iter().filter(|i| indexed(&i.action)) {
+            if item.action == Action::Copy || !base_hashes.contains_key(item.rel_path.as_ref()) {
+                totals.index_files += 1;
+                totals.index_bytes += item.meta.len;
+            }
+        }
+        totals
+    }
+
+    fn files_total(&self) -> u64 {
+        self.copy_files + self.index_files
+    }
+
+    fn bytes_total(&self) -> u64 {
+        self.copy_bytes + self.index_bytes
+    }
+}
+
+/// Reports the hashing pass on the same bar as the copy, throttled like the
+/// engine so a 100k-file index does not format 100k messages.
+struct IndexSink<'a> {
+    sink: Option<&'a Sink>,
+    totals: RunTotals,
+    files: AtomicU64,
+    bytes: AtomicU64,
+    started: Instant,
+    last_ms: AtomicU64,
+}
+
+impl<'a> IndexSink<'a> {
+    fn new(sink: Option<&'a Sink>, totals: RunTotals) -> Self {
+        IndexSink {
+            sink,
+            totals,
+            files: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            started: Instant::now(),
+            last_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    /// Record one file read for its hash.
+    fn advance(&self, len: u64) {
+        if self.sink.is_none() {
+            return;
+        }
+        let files = self.files.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
+        if self.due() {
+            self.emit(files, bytes);
+        }
+    }
+
+    /// Push the last state, so the bar lands on 100 % even when the pass ends
+    /// inside a throttle window.
+    fn finish(&self) {
+        self.emit(
+            self.files.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        );
+    }
+
+    fn emit(&self, files: u64, bytes: u64) {
+        let Some(sink) = self.sink else { return };
+        (sink.0)(&Progress {
+            files_done: self.totals.copy_files + files,
+            files_total: self.totals.files_total(),
+            bytes_done: self.totals.copy_bytes + bytes,
+            bytes_total: self.totals.bytes_total(),
+            phase_done: files,
+            phase_total: self.totals.index_files,
+            phase: Phase::Index,
+            current_file: None,
+        });
+    }
+
+    fn due(&self) -> bool {
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last_ms.load(Ordering::Relaxed);
+        if last != u64::MAX && now.saturating_sub(last) < PROGRESS_INTERVAL_MS {
+            return false;
+        }
+        self.last_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
 impl SnapshotStore {
     /// Layout under `root` (the backup destination root):
     /// `root/backups/` for snapshots, `root/.usbackup/snapshots.json` for the
@@ -289,8 +410,8 @@ impl SnapshotStore {
         }
     }
 
-    /// Report copy progress to `sink` (the CLI's progress bar). The scan and
-    /// the index pass are not reported: only the copy moves bytes.
+    /// Report progress to `sink` (the CLI's progress bar): the copy, then the
+    /// hashing pass, on one monotonic scale. The initial scan is not reported.
     pub fn with_progress(
         mut self,
         sink: Arc<dyn Fn(&crate::sync::Progress) + Send + Sync>,
@@ -398,15 +519,12 @@ impl SnapshotStore {
         plan: &[PlanItem],
         base: BaseSnapshot<'_>,
         src_root: &Path,
+        totals: &RunTotals,
     ) -> Result<String> {
+        let progress = IndexSink::new(self.progress.as_ref(), *totals);
         let lines: Vec<IndexLine> = plan
             .par_iter()
-            .filter(|item| {
-                matches!(
-                    item.action,
-                    Action::Copy | Action::LinkOrCopy | Action::Pointer
-                )
-            })
+            .filter(|item| indexed(&item.action))
             .map(|item| {
                 let pointer = item.action == Action::Pointer;
                 // Only a file we did not write inherits the base hash; a copied
@@ -423,9 +541,11 @@ impl SnapshotStore {
                         // indexes.
                         let root = if pointer { src_root } else { snapshot_dir };
                         let path = root.join(item.rel_path.as_ref());
-                        crate::sync::digest::hash_file(&path)
+                        let hash = crate::sync::digest::hash_file(&path)
                             .map_err(|e| SyncError::io(&path, e))?
-                            .0
+                            .0;
+                        progress.advance(item.meta.len);
+                        hash
                     }
                 };
                 Ok(IndexLine {
@@ -449,6 +569,7 @@ impl SnapshotStore {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        progress.finish();
         // The index is a text file a user may diff between snapshots, and a
         // HashMap's order is not: `write_index_lines` sorts.
         self.write_index_lines(dir_name, &lines)?;
@@ -717,6 +838,11 @@ impl SnapshotStore {
             });
         }
 
+        // Read before the copy: it decides how much of the index pass will
+        // have to read files, so the bar's totals can be fixed up front.
+        let base_hashes = self.base_hashes(&manifest);
+        let totals = RunTotals::of(&plan, &base_hashes);
+
         let mut engine = SyncEngine {
             base_root: base_dir,
             durability: self.durability,
@@ -725,7 +851,20 @@ impl SnapshotStore {
         .with_params(self.engine_params);
         if let Some(sink) = &self.progress {
             let sink = Arc::clone(&sink.0);
-            engine.progress = Some(Box::new(move |p| sink(p)));
+            // The engine only knows the copy; report it against the combined
+            // total so the index pass can carry on from where it stopped.
+            engine.progress = Some(Box::new(move |p| {
+                sink(&Progress {
+                    files_done: p.files_done,
+                    files_total: totals.files_total(),
+                    bytes_done: p.bytes_done,
+                    bytes_total: totals.bytes_total(),
+                    phase_done: p.phase_done,
+                    phase_total: p.phase_total,
+                    phase: p.phase,
+                    current_file: p.current_file.clone(),
+                });
+            }));
         }
         let stats = engine.execute(src_root, &new_dir, &plan)?;
         if stats.errors > 0 {
@@ -742,7 +881,6 @@ impl SnapshotStore {
         // Hash what landed on the key: the index is what `usbackup verify`
         // re-reads later, and what makes bit rot visible. Linked files inherit
         // the base index's hash, so this is mostly free for an unchanged tree.
-        let base_hashes = self.base_hashes(&manifest);
         let index = match self.write_index(
             &dir_name,
             &new_dir,
@@ -753,6 +891,7 @@ impl SnapshotStore {
                 owners: &base_owners,
             },
             src_root,
+            &totals,
         ) {
             Ok(name) => Some(name),
             Err(e) => {
@@ -1006,10 +1145,11 @@ mod tests {
         let seen: Arc<std::sync::Mutex<Vec<crate::sync::Progress>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let store = SnapshotStore::new(dir.path())
-            .with_progress(Arc::new(move |p: &crate::sync::Progress| {
+        let store = SnapshotStore::new(dir.path()).with_progress(Arc::new(
+            move |p: &crate::sync::Progress| {
                 sink.lock().unwrap().push(p.clone());
-            }));
+            },
+        ));
         store
             .create_snapshot(&src, &RetentionPolicy::default())
             .unwrap();
@@ -1017,10 +1157,56 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(!seen.is_empty(), "the copy phase must report progress");
         let last = seen.last().unwrap();
-        // Three files plus the symlink on unix, three files on Windows.
-        assert!(last.files_total >= 3, "{:?}", last);
+        // Three files plus the symlink on unix, three files on Windows, and
+        // every copied file is hashed again by the index pass.
+        assert!(last.files_total >= 6, "{:?}", last);
         assert_eq!(last.files_done, last.files_total, "the run completes");
         assert_eq!(last.percent(), 100);
+    }
+
+    /// The copy and the hashing pass share one bar: the index pass used to run
+    /// in silence, leaving the bar at 100 % for minutes on a key.
+    #[test]
+    fn the_index_pass_continues_the_bar_instead_of_restarting_it() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+
+        let seen: Arc<std::sync::Mutex<Vec<crate::sync::Progress>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let store = SnapshotStore::new(dir.path()).with_progress(Arc::new(
+            move |p: &crate::sync::Progress| {
+                sink.lock().unwrap().push(p.clone());
+            },
+        ));
+        store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+
+        let seen = seen.lock().unwrap();
+        let phases: Vec<Phase> = seen.iter().map(|p| p.phase).collect();
+        assert_eq!(phases.first(), Some(&Phase::Copy), "{phases:?}");
+        assert_eq!(phases.last(), Some(&Phase::Index), "{phases:?}");
+
+        let mut previous = 0;
+        for p in seen.iter() {
+            assert!(
+                p.percent() >= previous,
+                "the bar went backwards: {previous} then {:?}",
+                p
+            );
+            previous = p.percent();
+        }
+
+        // The index pass reports its own files, so the label can say
+        // "indexing 2 / 3" while the bar is already at 80 %.
+        let index: Vec<&crate::sync::Progress> =
+            seen.iter().filter(|p| p.phase == Phase::Index).collect();
+        let last = index.last().expect("the index pass reports");
+        assert_eq!(last.phase_done, last.phase_total, "{:?}", last);
+        assert_eq!(last.phase_total, 3, "the three copied files are hashed");
+        assert_eq!(last.files_done, last.files_total);
     }
 
     #[test]

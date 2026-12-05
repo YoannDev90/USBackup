@@ -267,7 +267,8 @@ Commands (default = daemon):
                             nothing (combine with --once or the daemon)
   --install-service         Install and enable the background service
   --update                  Download the latest release and replace this
-                            binary (checks its SHA256 first)
+                            binary (checks its SHA256 first), then restart
+                            the background service if it is running
   --help, -h                Show this help
   --version, -V             Show version
 
@@ -308,7 +309,7 @@ usbackup verify ABCD-1234 --snapshot 2026-11-30_09-12-00
 usbackup restore ABCD-1234 --to ~/recovered     # newest snapshot, elsewhere
 usbackup restore ABCD-1234 --keep-existing      # only bring back what is missing
 usbackup --install-service            # set up the background service
-usbackup --update                     # replace this binary with the latest release
+usbackup --update                     # replace this binary, restart the service
 ```
 
 When the agent runs **without a TTY** (as a background service), unknown devices are recorded as *pending* and a desktop notification tells you to run `usbackup approve <uuid>` from a terminal.

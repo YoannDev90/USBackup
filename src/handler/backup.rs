@@ -640,8 +640,9 @@ pub(crate) fn run_engine_sync(
     let filter = filter_builder.build();
 
     let src = Path::new(&rule.source_path);
-    // The bar is shared by both branches; `percent()` falls back to the file
-    // ratio when a snapshot only links files and transfers no bytes.
+    // The bar is shared by both branches. A snapshot reports its copy and its
+    // hashing pass on one scale; the message names the pass and counts that
+    // pass's own files, since the same file is counted once per pass.
     let bar = {
         let label = src
             .file_name()
@@ -650,9 +651,13 @@ pub(crate) fn run_engine_sync(
         let progress = progress.clone();
         std::sync::Arc::new(move |p: &crate::sync::Progress| {
             progress.set_position(p.percent());
+            let verb = match p.phase {
+                crate::sync::Phase::Copy => "copying",
+                crate::sync::Phase::Index => "indexing",
+            };
             progress.set_message(format!(
-                "{} · {} / {} files",
-                label, p.files_done, p.files_total
+                "{} · {} {} / {} files",
+                label, verb, p.phase_done, p.phase_total
             ));
         })
     };

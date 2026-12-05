@@ -5,6 +5,20 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The progress bar now covers the whole snapshot run** — the copy reached
+  100 % and then the hashing pass re-read every new file off the key in
+  silence, which on a big folder looks like a hang. Both passes now share one
+  monotonic bar: the copy fills it up to its share of the bytes, then the index
+  pass carries on from there, and the message names the pass ("copying 120 /
+  300 files", then "indexing 12 / 40 files").
+
+- **`--update` restarts the agent** — a service keeps running the binary it
+  started with, so a successful update now restarts it when it is active
+  (systemd user unit, launchd agent, Task Scheduler task) and prints the manual
+  command when it is not.
+
 ## [2.1.0] — 2026-11-30
 
 ### Added
