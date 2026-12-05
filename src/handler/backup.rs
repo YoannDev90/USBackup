@@ -710,14 +710,23 @@ pub(crate) fn run_engine_sync(
             _ => RetentionPolicy::default(),
         };
         if dry_run {
-            return store.preview(src).map(|p| {
-                (
-                    format!(
-                        "DRY RUN: would create snapshot {} with {} file(s) ({} bytes), {} to copy ({} bytes), {} reused",
-                        p.dir_name, p.files, p.bytes, p.to_copy_files, p.to_copy, p.to_point
-                    ),
-                    0,
-                )
+            return store.preview(src, &policy).map(|p| {
+                let mut message = format!(
+                    "DRY RUN: would create snapshot {} with {} file(s) ({} bytes), {} to copy ({} bytes), {} reused",
+                    p.dir_name, p.files, p.bytes, p.to_copy_files, p.to_copy, p.to_point
+                );
+                // Deleting old backups is the one destructive thing a run does,
+                // so a dry run names them.
+                if p.would_remove.is_empty() {
+                    message.push_str("; retention would delete nothing");
+                } else {
+                    message.push_str(&format!(
+                        "; retention would delete {}: {}",
+                        p.would_remove.len(),
+                        p.would_remove.join(", ")
+                    ));
+                }
+                (message, 0)
             });
         }
         store.create_snapshot(src, &policy).map(|r| {
@@ -1159,7 +1168,56 @@ mod engine_e2e {
             run_engine_sync(&rule, &dest, ProgressBar::hidden(), None, true).unwrap();
 
         assert!(summary.starts_with("DRY RUN"), "summary was: {}", summary);
+        assert!(
+            summary.contains("retention would delete nothing"),
+            "summary was: {}",
+            summary
+        );
         assert!(!dest.exists(), "a dry run must not create the store");
+    }
+
+    /// The dry run has to name what a real run would delete: retention is the
+    /// only thing a backup does that cannot be undone.
+    #[test]
+    fn dry_run_names_the_snapshots_retention_would_delete() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        let dest = dir.path().join("key");
+        let rule = BackupRule {
+            source_path: src.to_string_lossy().into_owned(),
+            destination_path: "docs".into(),
+            exclude: vec![],
+            delete_missing: false,
+            incremental: true,
+            snapshot_retention: Some(1),
+            post_backup_script: None,
+            unmount_after: false,
+            durability: crate::sync::Durability::default(),
+        };
+
+        let (first, _) = run_engine_sync(&rule, &dest, ProgressBar::hidden(), None, false).unwrap();
+        let created = first
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(':')
+            .to_string();
+
+        let (summary, _) =
+            run_engine_sync(&rule, &dest, ProgressBar::hidden(), None, true).unwrap();
+
+        assert!(
+            summary.contains(&format!("retention would delete 1: {created}")),
+            "summary was: {}",
+            summary
+        );
+        let store = crate::sync::SnapshotStore::new(&dest);
+        assert!(
+            store.backups_dir.join(&created).is_dir(),
+            "a dry run must not delete anything"
+        );
     }
 
     #[test]

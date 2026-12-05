@@ -41,7 +41,35 @@ pub fn asset_name() -> Option<&'static str> {
     }
 }
 
+/// The package manager that owns this install, if any.
+///
+/// Replacing the file behind Homebrew's or winget's back leaves them with a
+/// checksum they cannot match, and the next `upgrade` overwrites the update
+/// anyway. Naming the right command is friendlier than a half-broken install.
+fn package_manager(exe: &Path) -> Option<(&'static str, &'static str)> {
+    // Windows paths reach us with backslashes; one separator keeps the checks
+    // readable.
+    let path = exe.to_string_lossy().replace('\\', "/");
+    if path.contains("/Cellar/") {
+        // macOS (/opt/homebrew, /usr/local) and Linuxbrew all install there.
+        Some(("Homebrew", "brew upgrade usbackup"))
+    } else if path.contains("/WinGet/Packages/") {
+        Some(("winget", "winget upgrade YoannDev90.USBackup"))
+    } else {
+        None
+    }
+}
+
 pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let exe = std::env::current_exe()?;
+    if let Some((manager, command)) = package_manager(&exe) {
+        return Err(format!(
+            "this copy is installed by {manager} ({}); update it with `{command}`",
+            exe.display()
+        )
+        .into());
+    }
+
     let asset = asset_name().ok_or_else(|| {
         format!(
             "no release asset for {} {}",
@@ -86,7 +114,6 @@ pub fn run(force: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
     }
     println!("  ✓ checksum {actual}");
 
-    let exe = std::env::current_exe()?;
     replace_binary(&exe, &bytes)?;
     println!("  ✓ installed {}", exe.display());
 
@@ -181,7 +208,8 @@ fn parse_checksum(sums: &str, asset: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{asset_name, parse_checksum};
+    use super::{asset_name, package_manager, parse_checksum};
+    use std::path::Path;
 
     #[test]
     fn picks_the_hash_of_our_asset() {
@@ -198,6 +226,33 @@ cccc  usbackup-macos-universal";
             Some("bbbb")
         );
         assert_eq!(parse_checksum(sums, "usbackup-windows-x64.exe"), None);
+    }
+
+    #[test]
+    fn a_package_managed_install_is_left_to_its_package_manager() {
+        // macOS Homebrew, Linuxbrew, winget, then the plain cases.
+        for managed in [
+            "/opt/homebrew/Cellar/usbackup/2.2.0/bin/usbackup",
+            "/usr/local/Cellar/usbackup/2.2.0/bin/usbackup",
+            "/home/linuxbrew/.linuxbrew/Cellar/usbackup/2.2.0/bin/usbackup",
+            "C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Packages\\YoannDev90.USBackup_x\\usbackup.exe",
+        ] {
+            assert!(
+                package_manager(Path::new(managed)).is_some(),
+                "{managed} is owned by a package manager"
+            );
+        }
+        for own in [
+            "/usr/local/bin/usbackup",
+            "/home/me/.local/bin/usbackup",
+            "C:\\Users\\me\\bin\\usbackup.exe",
+        ] {
+            assert_eq!(
+                package_manager(Path::new(own)),
+                None,
+                "{own} is ours to replace"
+            );
+        }
     }
 
     #[test]

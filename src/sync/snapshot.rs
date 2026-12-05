@@ -205,6 +205,9 @@ pub struct SnapshotPreview {
     /// Number of files that would be left in the base snapshot and only
     /// referenced from this one's index (volume without hard links).
     pub to_point: u64,
+    /// Snapshots the retention policy would delete once this one exists, oldest
+    /// last. Empty when the policy keeps everything.
+    pub would_remove: Vec<String>,
 }
 
 /// What the index writer needs to know about the snapshot this one builds on.
@@ -849,18 +852,42 @@ impl SnapshotStore {
 
     /// What [`SnapshotStore::create_snapshot`] would do, without doing it.
     ///
-    /// Used by `--dry-run`: no directory, no manifest entry, no retention.
-    pub fn preview(&self, src_root: &Path) -> Result<SnapshotPreview> {
+    /// Used by `--dry-run`: no directory, no manifest entry, no retention. The
+    /// snapshots `policy` would delete are reported, not deleted.
+    pub fn preview(&self, src_root: &Path, policy: &RetentionPolicy) -> Result<SnapshotPreview> {
         let prepared = self.prepare(src_root)?;
+        let files = prepared.src_index.iter().filter(|e| !e.is_dir).count() as u64;
+        let bytes = prepared
+            .src_index
+            .iter()
+            .filter(|e| !e.is_dir && !e.is_symlink)
+            .map(|e| e.len)
+            .sum();
+
+        // Retention counts the snapshot this run would add, so ask it about the
+        // manifest as it will be, not as it is: `keep_last(1)` deletes the
+        // current newest even though nothing is over the limit today.
+        let mut simulated = prepared.manifest.clone();
+        simulated.snapshots.insert(
+            0,
+            SnapshotEntry {
+                dir_name: prepared.dir_name.clone(),
+                created_at: Utc::now(),
+                files,
+                bytes,
+                index: None,
+            },
+        );
+        let would_remove = self
+            .retention_indices(&simulated, policy)
+            .into_iter()
+            .map(|i| simulated.snapshots[i].dir_name.clone())
+            .collect();
+
         Ok(SnapshotPreview {
             dir_name: prepared.dir_name,
-            files: prepared.src_index.iter().filter(|e| !e.is_dir).count() as u64,
-            bytes: prepared
-                .src_index
-                .iter()
-                .filter(|e| !e.is_dir && !e.is_symlink)
-                .map(|e| e.len)
-                .sum(),
+            files,
+            bytes,
             to_copy: bytes_to_copy(&prepared.plan),
             to_copy_files: prepared
                 .plan
@@ -872,6 +899,7 @@ impl SnapshotStore {
                 .iter()
                 .filter(|p| p.action == Action::Pointer)
                 .count() as u64,
+            would_remove,
         })
     }
 
@@ -1404,13 +1432,36 @@ mod tests {
     }
 
     #[test]
+    fn preview_says_what_retention_would_delete() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src");
+        seed(&src).unwrap();
+        let store = SnapshotStore::new(dir.path());
+        let first = store
+            .create_snapshot(&src, &RetentionPolicy::default())
+            .unwrap();
+
+        // Nothing over the limit today, yet the new snapshot pushes the
+        // existing one out: the preview must say so.
+        let preview = store.preview(&src, &RetentionPolicy::keep_last(1)).unwrap();
+        assert_eq!(preview.would_remove, vec![first.dir_name.clone()]);
+        assert!(
+            store.backups_dir.join(&first.dir_name).is_dir(),
+            "a preview deletes nothing"
+        );
+
+        let keep_all = store.preview(&src, &RetentionPolicy::default()).unwrap();
+        assert!(keep_all.would_remove.is_empty());
+    }
+
+    #[test]
     fn preview_reports_counts_and_creates_nothing() {
         let dir = tempdir().unwrap();
         let src = dir.path().join("src");
         seed(&src).unwrap();
         let store = SnapshotStore::new(dir.path());
 
-        let preview = store.preview(&src).unwrap();
+        let preview = store.preview(&src, &RetentionPolicy::default()).unwrap();
 
         assert!(preview.files >= 3, "got {:?}", preview);
         assert!(preview.bytes >= 12);

@@ -263,12 +263,14 @@ Commands (default = daemon):
                             Copy a snapshot back out of the key; the target
                             defaults to the rule's original source folder
   --once                    Back up the keys plugged in right now, then exit
-  --dry-run                 Plan the run and report what would change; write
-                            nothing (combine with --once or the daemon)
+  --dry-run                 Plan the run and report what would change,
+                            including the snapshots retention would delete;
+                            write nothing (combine with --once or the daemon)
   --install-service         Install and enable the background service
   --update                  Download the latest release and replace this
                             binary (checks its SHA256 first), then restart
-                            the background service if it is running
+                            the background service if it is running; refuses
+                            on a Homebrew or winget install
   --help, -h                Show this help
   --version, -V             Show version
 
@@ -303,7 +305,7 @@ usbackup list-devices                 # show all known devices
 usbackup approve ABCD-1234            # approve a device queued by a headless run
 usbackup approve ABCD-1234 --configure  # approve + launch the wizard now
 usbackup --once                       # one-shot run for a cron/timer job
-usbackup --once --dry-run -v          # show what a run would copy and remove
+usbackup --once --dry-run -v          # what a run would copy, remove and prune
 usbackup verify ABCD-1234             # check the newest snapshot on the key
 usbackup verify ABCD-1234 --snapshot 2026-11-30_09-12-00
 usbackup restore ABCD-1234 --to ~/recovered     # newest snapshot, elsewhere

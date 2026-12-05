@@ -44,12 +44,14 @@ Commands (default = daemon):
                             Copy a snapshot back out of the key; the target
                             defaults to the rule's original source folder
   --once                    Back up the keys plugged in right now, then exit
-  --dry-run                 Plan the run and report what would change; write
-                            nothing (combine with --once or the daemon)
+  --dry-run                 Plan the run and report what would change,
+                            including the snapshots retention would delete;
+                            write nothing (combine with --once or the daemon)
   --install-service         Install and enable the background service
   --update                  Download the latest release and replace this
                             binary (checks its SHA256 first), then restart
-                            the background service if it is running
+                            the background service if it is running; refuses
+                            on a Homebrew or winget install
   --help, -h                Show this help
   --version, -V             Show version
 

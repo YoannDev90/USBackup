@@ -5,6 +5,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.2.0] — 2026-12-05
+
 ### Changed
 
 - **The bar moves from the first second** — the walk of the source used to be
@@ -26,6 +28,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   started with, so a successful update now restarts it when it is active
   (systemd user unit, launchd agent, Task Scheduler task) and prints the manual
   command when it is not.
+
+### Added
+
+- **`--dry-run` says what retention would delete** — the dry run named the
+  snapshot it would create but stayed silent on the ones a real run would
+  remove, which is the only thing a backup does that cannot be undone. It now
+  simulates the manifest once the new snapshot exists, so `keep_last(1)` on a
+  key holding two snapshots reports the one that would go, before anything is
+  touched.
+
+### Fixed
+
+- **`--update` leaves package-managed installs alone** — replacing the file
+  behind Homebrew's or winget's back leaves the package manager with a checksum
+  it cannot match, and the next upgrade overwrites the update anyway. The
+  updater now refuses, names the manager, and gives the right command
+  (`brew upgrade usbackup`, `winget upgrade YoannDev90.USBackup`).
 
 ## [2.1.0] — 2026-11-30
 
@@ -403,7 +422,8 @@ correctness, security hardening, headless operation, and a proper CLI.
 - Interactive device whitelisting wizard.
 - Post-backup actions (script / unmount).
 
-[Unreleased]: https://github.com/YoannDev90/USBackup/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/YoannDev90/USBackup/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/YoannDev90/USBackup/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/YoannDev90/USBackup/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/YoannDev90/USBackup/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/YoannDev90/USBackup/compare/v1.0.0...v2.0.0
